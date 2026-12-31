@@ -1,9 +1,11 @@
 /**
- * Thin argv front-end. Phase 0 implements --help only; later phases
- * fill in --info (GGUF inspector) and generate().
+ * Thin argv front-end. Phase 1: --help and --info. Generation comes later.
  */
 
 import { pathToFileURL } from "node:url";
+
+import { formatGgufInfo } from "./gguf/info.ts";
+import { openGguf } from "./gguf/reader.ts";
 
 export const HELP = `ts-llm — pure TypeScript LLM inference
 
@@ -102,7 +104,24 @@ export function main(argv: string[] = process.argv.slice(2)): void {
     return;
   }
 
-  console.error("ts-llm: only --help is implemented (phase 0)");
+  if (args.info) {
+    if (args.model === undefined) {
+      console.error("ts-llm: --info requires --model <path>");
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      const gguf = openGguf(args.model);
+      process.stdout.write(formatGgufInfo(gguf));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`ts-llm: ${message}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  console.error("ts-llm: generation is not implemented yet (phase 6+)");
   process.exitCode = 1;
 }
 
