@@ -315,23 +315,35 @@ export function findTensor(file: GgufFile, name: string): GgufTensorInfo | undef
   return file.tensors.find((t) => t.name === name);
 }
 
-export function readTensorData(file: GgufFile, name: string): Uint8Array {
+export function requireTensor(file: GgufFile, name: string): GgufTensorInfo {
   const tensor = findTensor(file, name);
   if (tensor === undefined) {
     throw new Error(`tensor not found: ${name}`);
   }
+  return tensor;
+}
+
+/** Read `nBytes` starting `relOffset` bytes into the named tensor's payload. */
+export function readTensorSlice(file: GgufFile, name: string, relOffset: number, nBytes: number): Uint8Array {
+  const tensor = requireTensor(file, name);
+  if (relOffset < 0 || nBytes < 0 || relOffset + nBytes > tensor.nBytes) {
+    throw new Error(
+      `slice [${relOffset}, ${relOffset + nBytes}) is outside tensor ${name} (${tensor.nBytes} bytes)`,
+    );
+  }
+  const abs = tensor.fileOffset + relOffset;
   if (file.bytes !== undefined) {
-    return file.bytes.subarray(tensor.fileOffset, tensor.fileOffset + tensor.nBytes);
+    return file.bytes.subarray(abs, abs + nBytes);
   }
   if (file.path === undefined) {
     throw new Error(`cannot read tensor ${name}: GGUF has no path or in-memory bytes`);
   }
   const fd = fs.openSync(file.path, "r");
   try {
-    const buf = Buffer.alloc(tensor.nBytes);
+    const buf = Buffer.alloc(nBytes);
     let off = 0;
-    while (off < tensor.nBytes) {
-      const n = fs.readSync(fd, buf, off, tensor.nBytes - off, tensor.fileOffset + off);
+    while (off < nBytes) {
+      const n = fs.readSync(fd, buf, off, nBytes - off, abs + off);
       if (n === 0) {
         throw new Error(`unexpected EOF reading tensor ${name}`);
       }
@@ -341,6 +353,11 @@ export function readTensorData(file: GgufFile, name: string): Uint8Array {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+export function readTensorData(file: GgufFile, name: string): Uint8Array {
+  const tensor = requireTensor(file, name);
+  return readTensorSlice(file, name, 0, tensor.nBytes);
 }
 
 export function metadataString(meta: Map<string, GgufMetadataValue>, key: string): string | undefined {
