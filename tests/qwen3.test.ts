@@ -423,3 +423,35 @@ test("tiny net: generate n tokens, stop without emitting the stop id", async () 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("tiny net: temp 0 matches greedy; top-k 1 matches greedy; seed is deterministic", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-llm-gen-sample-"));
+  const file = path.join(dir, "tiny.gguf");
+  try {
+    fs.writeFileSync(file, tinyGguf());
+    const loaded = load(file, { nCtx: 8 });
+    const promptTokens = [3];
+
+    async function idsOf(opts: Parameters<typeof generate>[2]): Promise<number[]> {
+      const out: number[] = [];
+      for await (const t of generate(loaded, "", {
+        ...opts,
+        promptLogits: promptFromTokens(loaded, promptTokens),
+      })) {
+        out.push(t.id);
+      }
+      return out;
+    }
+
+    const greedy = await idsOf({ n: 4, temp: 0 });
+    assert.deepEqual(await idsOf({ n: 4 }), greedy);
+    assert.deepEqual(await idsOf({ n: 4, temp: 1, topK: 1, seed: 99 }), greedy);
+
+    const a = await idsOf({ n: 4, temp: 1, seed: 1 });
+    const b = await idsOf({ n: 4, temp: 1, seed: 1 });
+    assert.deepEqual(a, b);
+    assert.equal(a.length, 4);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

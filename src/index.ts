@@ -1,5 +1,5 @@
 /**
- * Public API: load a GGUF, prefill, greedy generate.
+ * Public API: load a GGUF, prefill, generate.
  */
 
 import { openGguf } from "./gguf/reader.ts";

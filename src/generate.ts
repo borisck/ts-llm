@@ -1,12 +1,14 @@
 /**
- * Prefill + greedy decode loop. Yields one decoded piece per generated token.
- * Stop tokens (EOS / EOT / <|im_end|> / <|endoftext|>) are not emitted.
+ * Prefill + decode loop. Yields one decoded piece per generated token.
+ * `temp === 0` (default) is greedy argmax; otherwise temperature / top-k with a
+ * seeded mulberry32 RNG. Stop tokens (EOS / EOT / <|im_end|> / <|endoftext|>)
+ * are not emitted.
  */
 
 import type { LoadedModel, PromptLogits } from "./index.ts";
 import { createKvCache } from "./model/kv-cache.ts";
 import { forward, prefill, type ForwardOptions } from "./model/qwen3.ts";
-import { argmax } from "./sample.ts";
+import { mulberry32, sample } from "./sample.ts";
 import type { Tokenizer } from "./tokenizer/bpe.ts";
 
 /** llama.cpp `is_eog` names that appear in Qwen3 (and common cousins). */
@@ -27,6 +29,12 @@ export type GenerateOptions = ForwardOptions & {
    * the CLI can dump last-position logits without paying twice.
    */
   promptLogits?: PromptLogits;
+  /** Temperature. 0 (default) is greedy argmax and ignores `seed`. */
+  temp?: number;
+  /** Keep the k highest logits before sampling. 0 (default) keeps the full vocab. */
+  topK?: number;
+  /** RNG seed for `temp > 0`. Default 0. Ignored when greedy. */
+  seed?: number;
 };
 
 /** Incremental UTF-8 decoder for BPE byte pieces that may split a code point. */
@@ -68,7 +76,7 @@ function prefillPrompt(loaded: LoadedModel, prompt: string, opts?: ForwardOption
 }
 
 /**
- * Greedy generate: prefill the raw prompt, then decode up to `n` tokens.
+ * Prefill the raw prompt, then decode up to `n` tokens.
  * EOS / EOT are not yielded. Pieces use streaming UTF-8 (a piece may be empty
  * until a multi-byte character completes).
  */
@@ -82,6 +90,20 @@ export async function* generate(
     throw new Error(`n ${n} must be a non-negative integer`);
   }
 
+  const temp = opts.temp ?? 0;
+  const k = opts.topK ?? 0;
+  const seed = opts.seed ?? 0;
+  if (!Number.isFinite(temp) || temp < 0) {
+    throw new Error(`temp ${temp} must be a non-negative number`);
+  }
+  if (!Number.isInteger(k) || k < 0) {
+    throw new Error(`topK ${k} must be a non-negative integer`);
+  }
+  if (!Number.isInteger(seed)) {
+    throw new Error(`seed ${seed} must be an integer`);
+  }
+  const rng = temp === 0 ? () => 0 : mulberry32(seed);
+
   const started = opts.promptLogits ?? prefillPrompt(loaded, prompt, opts);
   const { cache } = started;
   let logits = started.logits;
@@ -94,7 +116,7 @@ export async function* generate(
   const forwardOpts: ForwardOptions = { stopAfterLayer: opts.stopAfterLayer };
 
   for (let i = 0; i < n; i++) {
-    const id = argmax(logits);
+    const id = sample(logits, rng, { temp, topK: k });
     if (stop.has(id)) break;
 
     const piece = decoder.push(loaded.tokenizer.tokenBytes(id));

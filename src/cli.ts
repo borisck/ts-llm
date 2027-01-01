@@ -1,5 +1,5 @@
 /**
- * Thin argv front-end: --info, and --prompt → greedy generate.
+ * Thin argv front-end: --info, and --prompt → generate.
  */
 
 import { pathToFileURL } from "node:url";
@@ -27,7 +27,9 @@ Options:
   --prompt <text>          Raw prompt (no chat template)
   --n <int>                Tokens to generate (default: 16)
   --ids                    Print generated token ids instead of decoded text
-  --temp <float>           Temperature; only 0 (greedy) is implemented
+  --temp <float>           Temperature (default: 0 = greedy)
+  --top-k <int>            Sample from the k highest logits (default: 0 = all)
+  --seed <int>             RNG seed for temp > 0 (default: 0)
   --n-ctx <int>            KV cache length (default: ${DEFAULT_N_CTX})
   --dump-logits            Print last-position hash, argmax, min/max, top-8 (stderr)
   --stop-after-layer <k>   Run layers 0..=k only, then the lm_head (debug)
@@ -44,6 +46,8 @@ export type CliArgs = {
   prompt: string | undefined;
   n: number;
   temp: number;
+  topK: number;
+  seed: number;
   nCtx: number | undefined;
   stopAfterLayer: number | undefined;
 };
@@ -58,6 +62,8 @@ export function parseArgs(argv: string[]): CliArgs {
     prompt: undefined,
     n: 16,
     temp: 0,
+    topK: 0,
+    seed: 0,
     nCtx: undefined,
     stopAfterLayer: undefined,
   };
@@ -104,6 +110,18 @@ export function parseArgs(argv: string[]): CliArgs {
         args.temp = Number(take("--temp"));
         if (!Number.isFinite(args.temp) || args.temp < 0) {
           throw new Error("--temp must be a non-negative number");
+        }
+        break;
+      case "--top-k":
+        args.topK = Number(take("--top-k"));
+        if (!Number.isInteger(args.topK) || args.topK < 0) {
+          throw new Error("--top-k must be a non-negative integer");
+        }
+        break;
+      case "--seed":
+        args.seed = Number(take("--seed"));
+        if (!Number.isInteger(args.seed)) {
+          throw new Error("--seed must be an integer");
         }
         break;
       case "--n-ctx":
@@ -168,12 +186,6 @@ async function runPrompt(args: CliArgs): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  if (args.temp !== 0) {
-    console.error("ts-llm: only greedy sampling (temp 0) is implemented");
-    process.exitCode = 1;
-    return;
-  }
-
   const limit = heapLimitMb();
   if (limit < 4000) {
     console.error(
@@ -224,6 +236,9 @@ async function runPrompt(args: CliArgs): Promise<void> {
   let produced = 0;
   for await (const tok of generate(loaded, args.prompt, {
     n: args.n,
+    temp: args.temp,
+    topK: args.topK,
+    seed: args.seed,
     stopAfterLayer: args.stopAfterLayer,
     promptLogits,
   })) {
