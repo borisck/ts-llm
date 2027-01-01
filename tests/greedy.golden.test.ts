@@ -12,7 +12,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { load, logitsForPrompt } from "../src/index.ts";
+import { generate, load, logitsForPrompt } from "../src/index.ts";
 import { argmax } from "../src/sample.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -40,4 +40,26 @@ test("greedy first token matches llama.cpp on three prompts", { skip, timeout: 6
     );
     assert.equal(gotPiece, piece);
   }
+});
+
+const fixture16 = JSON.parse(
+  fs.readFileSync(path.join(here, "fixtures", "qwen3-0.6b-greedy-n16.json"), "utf8"),
+) as {
+  prompt: string;
+  n: number;
+  ids: number[];
+  text: string;
+};
+
+test("greedy n=16 matches llama.cpp on Hello, my name is", { skip, timeout: 600_000 }, async () => {
+  assert.ok(modelPath);
+  const loaded = load(modelPath, { nCtx: 64 });
+  const ids: number[] = [];
+  let text = "";
+  for await (const t of generate(loaded, fixture16.prompt, { n: fixture16.n })) {
+    ids.push(t.id);
+    text += t.piece;
+  }
+  assert.deepEqual(ids, fixture16.ids);
+  assert.equal(text, fixture16.text);
 });

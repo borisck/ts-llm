@@ -1,5 +1,5 @@
 /**
- * Public API. `generate()` arrives in Phase 7.
+ * Public API: load a GGUF, prefill, greedy generate.
  */
 
 import { openGguf } from "./gguf/reader.ts";
@@ -14,6 +14,9 @@ import {
 } from "./model/qwen3.ts";
 import { loadQwen3Weights, type WeightLoadProgress } from "./model/weights.ts";
 import { loadTokenizer, type Tokenizer } from "./tokenizer/bpe.ts";
+
+export { generate, stopTokenIds, Utf8TokenDecoder } from "./generate.ts";
+export type { GenerateOptions, GeneratedToken } from "./generate.ts";
 
 export const version = "0.0.1";
 

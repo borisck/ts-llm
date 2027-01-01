@@ -1,5 +1,5 @@
 /**
- * Thin argv front-end. Phase 6: --info, and --prompt → last-position top-5.
+ * Thin argv front-end: --info, and --prompt → greedy generate.
  */
 
 import { pathToFileURL } from "node:url";
@@ -7,7 +7,7 @@ import v8 from "node:v8";
 
 import { formatGgufInfo } from "./gguf/info.ts";
 import { openGguf } from "./gguf/reader.ts";
-import { DEFAULT_N_CTX, load, logitsForPrompt } from "./index.ts";
+import { generate, DEFAULT_N_CTX, load, logitsForPrompt } from "./index.ts";
 import { argmax, logitsDigest, topK } from "./sample.ts";
 import type { Tokenizer } from "./tokenizer/bpe.ts";
 
@@ -16,7 +16,7 @@ export const HELP = `ts-llm — pure TypeScript LLM inference
 Usage:
   ts-llm --help
   ts-llm --model <path> --info
-  ts-llm --model <path> --prompt <text> [--n-ctx <int>] [--dump-logits]
+  ts-llm --model <path> --prompt <text> [--n <int>] [--ids] [--n-ctx <int>] [--dump-logits]
 
 Load dequantizes Q8_0 weights to f32 (~2.4 GB for Qwen3-0.6B). Run with
   node --max-old-space-size=8192
@@ -25,10 +25,11 @@ or npm run cli -- ...
 Options:
   --model <path>           Path to a GGUF file
   --prompt <text>          Raw prompt (no chat template)
-  --n <int>                Tokens to generate (phase 7; ignored for now)
+  --n <int>                Tokens to generate (default: 16)
+  --ids                    Print generated token ids instead of decoded text
   --temp <float>           Temperature; only 0 (greedy) is implemented
   --n-ctx <int>            KV cache length (default: ${DEFAULT_N_CTX})
-  --dump-logits            Print last-position hash, argmax, min/max, top-8
+  --dump-logits            Print last-position hash, argmax, min/max, top-8 (stderr)
   --stop-after-layer <k>   Run layers 0..=k only, then the lm_head (debug)
   --info                   Print GGUF metadata and exit
   --help                   Show this help
@@ -38,6 +39,7 @@ export type CliArgs = {
   help: boolean;
   info: boolean;
   dumpLogits: boolean;
+  ids: boolean;
   model: string | undefined;
   prompt: string | undefined;
   n: number;
@@ -51,6 +53,7 @@ export function parseArgs(argv: string[]): CliArgs {
     help: false,
     info: false,
     dumpLogits: false,
+    ids: false,
     model: undefined,
     prompt: undefined,
     n: 16,
@@ -81,6 +84,9 @@ export function parseArgs(argv: string[]): CliArgs {
         break;
       case "--dump-logits":
         args.dumpLogits = true;
+        break;
+      case "--ids":
+        args.ids = true;
         break;
       case "--model":
         args.model = take("--model");
@@ -143,11 +149,15 @@ function formatTop(tokenizer: Tokenizer, logits: Float32Array, k: number): strin
   return lines.join("\n") + "\n";
 }
 
+function formatIds(ids: readonly number[]): string {
+  return `[${ids.join(", ")}]`;
+}
+
 function heapLimitMb(): number {
   return v8.getHeapStatistics().heap_size_limit / (1024 * 1024);
 }
 
-function runPrompt(args: CliArgs): void {
+async function runPrompt(args: CliArgs): Promise<void> {
   if (args.model === undefined) {
     console.error("ts-llm: --prompt requires --model <path>");
     process.exitCode = 1;
@@ -187,26 +197,53 @@ function runPrompt(args: CliArgs): void {
 
   process.stderr.write("running prefill...\n");
   const t1 = Date.now();
-  const { tokens, logits } = logitsForPrompt(loaded, args.prompt, {
+  const promptLogits = logitsForPrompt(loaded, args.prompt, {
     stopAfterLayer: args.stopAfterLayer,
   });
-  process.stderr.write(`prefill ${tokens.length} token(s) in ${((Date.now() - t1) / 1000).toFixed(1)}s\n`);
+  process.stderr.write(
+    `prefill ${promptLogits.tokens.length} token(s) in ${((Date.now() - t1) / 1000).toFixed(1)}s\n`,
+  );
+  process.stderr.write(`prompt tokens (${promptLogits.tokens.length}): ${formatIds(promptLogits.tokens)}\n`);
 
-  process.stdout.write(`prompt tokens (${tokens.length}): [${tokens.join(", ")}]\n`);
   if (args.dumpLogits) {
-    const d = logitsDigest(logits);
-    process.stdout.write(
-      `logits: n=${logits.length} argmax=${d.argmax} max=${d.max} min=${d.min} hash=${d.hash}\n`,
+    const d = logitsDigest(promptLogits.logits);
+    process.stderr.write(
+      `logits: n=${promptLogits.logits.length} argmax=${d.argmax} max=${d.max} min=${d.min} hash=${d.hash}\n`,
     );
-    process.stdout.write(formatTop(loaded.tokenizer, logits, 8));
-  } else {
-    process.stdout.write(formatTop(loaded.tokenizer, logits, 5));
+    process.stderr.write(formatTop(loaded.tokenizer, promptLogits.logits, 8));
+    process.stderr.write(
+      `greedy first token: ${d.argmax} ${formatPiece(loaded.tokenizer, argmax(promptLogits.logits))}\n`,
+    );
   }
-  const id = argmax(logits);
-  process.stdout.write(`greedy first token: ${id} ${formatPiece(loaded.tokenizer, id)}\n`);
+
+  const ids: number[] = [];
+  const t2 = Date.now();
+  // `\r` on stderr shares the cursor with stdout on a TTY, so it would
+  // overwrite streamed pieces. Only show a decode spinner when stdout is piped.
+  const decodeProgress = process.stderr.isTTY && !process.stdout.isTTY;
+  let produced = 0;
+  for await (const tok of generate(loaded, args.prompt, {
+    n: args.n,
+    stopAfterLayer: args.stopAfterLayer,
+    promptLogits,
+  })) {
+    ids.push(tok.id);
+    produced++;
+    if (decodeProgress) {
+      process.stderr.write(`\rdecode ${produced}/${args.n}`.padEnd(40));
+    }
+    if (!args.ids) process.stdout.write(tok.piece);
+  }
+  if (decodeProgress) process.stderr.write("\r".padEnd(40) + "\r");
+  if (args.ids) {
+    process.stdout.write(formatIds(ids) + "\n");
+  } else {
+    process.stdout.write("\n");
+  }
+  process.stderr.write(`generated ${ids.length} token(s) in ${((Date.now() - t2) / 1000).toFixed(1)}s\n`);
 }
 
-export function main(argv: string[] = process.argv.slice(2)): void {
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   let args: CliArgs;
   try {
     args = parseArgs(argv);
@@ -241,7 +278,7 @@ export function main(argv: string[] = process.argv.slice(2)): void {
 
   if (args.prompt !== undefined) {
     try {
-      runPrompt(args);
+      await runPrompt(args);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(`ts-llm: ${message}`);
@@ -256,5 +293,5 @@ export function main(argv: string[] = process.argv.slice(2)): void {
 
 const entry = process.argv[1];
 if (entry !== undefined && import.meta.url === pathToFileURL(entry).href) {
-  main();
+  await main();
 }

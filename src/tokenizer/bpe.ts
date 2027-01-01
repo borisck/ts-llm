@@ -42,10 +42,13 @@ export type Tokenizer = {
   tokenTypes: number[];
   bosTokenId: number | undefined;
   eosTokenId: number | undefined;
+  eotTokenId: number | undefined;
   addBos: boolean;
   addEos: boolean;
   encode(text: string, opts?: EncodeOptions): number[];
   decode(ids: readonly number[], opts?: DecodeOptions): string;
+  /** Raw GPT-2 byte mapping for one id. Used by streaming UTF-8 decode. */
+  tokenBytes(id: number, opts?: DecodeOptions): Uint8Array;
 };
 
 type Symbol = {
@@ -278,6 +281,21 @@ export function loadTokenizer(file: GgufFile): Tokenizer {
   const addEos = file.metadata.get("tokenizer.ggml.add_eos_token") === true;
   const bosTokenId = metadataNumber(file.metadata, "tokenizer.ggml.bos_token_id");
   const eosTokenId = metadataNumber(file.metadata, "tokenizer.ggml.eos_token_id");
+  const eotTokenId =
+    metadataNumber(file.metadata, "tokenizer.ggml.eot_token_id") ??
+    tokenToId.get("<|im_end|>") ??
+    tokenToId.get("<|eot_id|>") ??
+    eosTokenId;
+
+  const tokenBytes = (id: number, opts: DecodeOptions = {}): Uint8Array => {
+    const special = opts.special !== false;
+    const token = tokens[id];
+    const type = tokenTypes[id];
+    if (token === undefined || type === undefined) {
+      throw new Error(`token id ${id} is out of range (vocab ${tokens.length})`);
+    }
+    return pieceBytes(token, type, special);
+  };
 
   const encode = (text: string, opts: EncodeOptions = {}): number[] => {
     const addSpecial = opts.addSpecial !== false;
@@ -309,16 +327,10 @@ export function loadTokenizer(file: GgufFile): Tokenizer {
   };
 
   const decode = (ids: readonly number[], opts: DecodeOptions = {}): string => {
-    const special = opts.special !== false;
     const chunks: Uint8Array[] = [];
     let n = 0;
     for (const id of ids) {
-      const token = tokens[id];
-      const type = tokenTypes[id];
-      if (token === undefined || type === undefined) {
-        throw new Error(`token id ${id} is out of range (vocab ${tokens.length})`);
-      }
-      const bytes = pieceBytes(token, type, special);
+      const bytes = tokenBytes(id, opts);
       chunks.push(bytes);
       n += bytes.length;
     }
@@ -338,9 +350,11 @@ export function loadTokenizer(file: GgufFile): Tokenizer {
     tokenTypes,
     bosTokenId,
     eosTokenId,
+    eotTokenId,
     addBos,
     addEos,
     encode,
     decode,
+    tokenBytes,
   };
 }

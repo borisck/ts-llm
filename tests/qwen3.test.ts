@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { parseGgufBytes } from "../src/gguf/reader.ts";
 import { GgmlType } from "../src/gguf/types.ts";
-import { load } from "../src/index.ts";
+import { generate, load } from "../src/index.ts";
 import type { MathBackend } from "../src/math/backend.ts";
 import { gemv, naiveBackend, rmsNorm, ropeNeoX } from "../src/math/naive.ts";
 import { qwen3ConfigFromGguf, type Qwen3Config } from "../src/model/config.ts";
@@ -362,4 +362,64 @@ test("prefill rejects an empty prompt", () => {
   const config = tinyConfig();
   const model = createQwen3Model(config, allocQwen3Weights(config, tinyFill));
   assert.throws(() => prefill(model, [], createKvCache(config)), /prompt is empty/);
+});
+
+function promptFromTokens(loaded: ReturnType<typeof load>, tokens: number[]) {
+  const cache = createKvCache(loaded.config, loaded.nCtx);
+  const logits = Float32Array.from(prefill(loaded.model, tokens, cache));
+  return { tokens, logits, cache };
+}
+
+test("tiny net: generate n tokens, stop without emitting the stop id", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-llm-gen-"));
+  const file = path.join(dir, "tiny.gguf");
+  try {
+    fs.writeFileSync(file, tinyGguf());
+    const loaded = load(file, { nCtx: 8 });
+    // Vocab is t0..t15; qwen2 splits letters from digits, so skip encode().
+    const promptTokens = [3];
+    const expected = promptFromTokens(loaded, promptTokens);
+    const first = argmax(expected.logits);
+    const second = argmax(forward(loaded.model, first, 1, expected.cache));
+
+    const n1: number[] = [];
+    for await (const t of generate(loaded, "", { n: 1, promptLogits: promptFromTokens(loaded, promptTokens) })) {
+      n1.push(t.id);
+    }
+    assert.deepEqual(n1, [first]);
+
+    const n3: number[] = [];
+    for await (const t of generate(loaded, "", { n: 3, promptLogits: promptFromTokens(loaded, promptTokens) })) {
+      n3.push(t.id);
+    }
+    assert.equal(n3.length, 3);
+    assert.equal(n3[0], first);
+    assert.equal(n3[1], second);
+
+    const stopped: number[] = [];
+    for await (const t of generate(loaded, "", {
+      n: 8,
+      stop: [first],
+      promptLogits: promptFromTokens(loaded, promptTokens),
+    })) {
+      stopped.push(t.id);
+    }
+    assert.deepEqual(stopped, []);
+
+    const none: number[] = [];
+    for await (const t of generate(loaded, "", { n: 0, promptLogits: promptFromTokens(loaded, promptTokens) })) {
+      none.push(t.id);
+    }
+    assert.deepEqual(none, []);
+
+    const pieces: string[] = [];
+    const ids: number[] = [];
+    for await (const t of generate(loaded, "", { n: 3, promptLogits: promptFromTokens(loaded, promptTokens) })) {
+      ids.push(t.id);
+      pieces.push(t.piece);
+    }
+    assert.equal(pieces.join(""), loaded.tokenizer.decode(ids));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

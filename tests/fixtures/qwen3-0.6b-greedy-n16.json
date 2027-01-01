@@ -1,0 +1,9 @@
+{
+  "model": "Qwen3-0.6B-Q8_0.gguf",
+  "oracle": "llama-completion -ngl 0 --device none --no-op-offload --temp 0 --top-k 1 -no-cnv --n 16 --special --no-display-prompt --seed 0 -fa off",
+  "add_bos": false,
+  "prompt": "Hello, my name is",
+  "n": 16,
+  "ids": [444, 2210, 13, 358, 2776, 264, 220, 17, 17, 4666, 6284, 5458, 504, 5616, 13, 358],
+  "text": " Lina. I'm a 22-year-old student from China. I"
+}

@@ -100,6 +100,9 @@ test("toy BPE merges and special partition", () => {
   assert.equal(tok.decode([5, 2]), "<s>ab");
   assert.equal(tok.decode([5, 2], { special: false }), "ab");
   assert.equal(tok.addBos, false);
+  assert.equal(tok.eotTokenId, undefined);
+  assert.deepEqual([...tok.tokenBytes(2)], [...new TextEncoder().encode("ab")]);
+  assert.equal(tok.tokenBytes(5, { special: false }).length, 0);
 });
 
 test("toy BPE add_bos prepends when the file asks", () => {
@@ -140,6 +143,7 @@ test("Qwen3 GGUF encode/decode matches the llama.cpp fixture", { skip: modelPath
   assert.equal(tok.addBos, false);
   assert.equal(tok.bosTokenId, 151643);
   assert.equal(tok.eosTokenId, 151645);
+  assert.equal(tok.eotTokenId, 151645);
   assert.equal(tok.tokens.length, 151936);
 
   for (const { text, ids } of fixture.cases) {
