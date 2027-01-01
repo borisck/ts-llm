@@ -15,6 +15,8 @@ import {
 import { loadQwen3Weights, type WeightLoadProgress } from "./model/weights.ts";
 import { loadTokenizer, type Tokenizer } from "./tokenizer/bpe.ts";
 
+export { applyChatTemplate, splitThink } from "./chat.ts";
+export type { ChatMessage, ChatRole, ChatTemplateOptions } from "./chat.ts";
 export { generate, stopTokenIds, Utf8TokenDecoder } from "./generate.ts";
 export type { GenerateOptions, GeneratedToken } from "./generate.ts";
 

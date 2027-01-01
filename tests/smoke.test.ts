@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { HELP, parseArgs } from "../src/cli.ts";
+import { applyChatTemplate } from "../src/chat.ts";
+import { formatTokenTiming, HELP, oneShotPrompt, parseArgs } from "../src/cli.ts";
+
+const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
 test("smoke", () => {
   assert.equal(1 + 1, 2);
+});
+
+test("formatTokenTiming includes tokens/sec", () => {
+  assert.equal(formatTokenTiming(12, 45_000), "12 token(s) in 45.0s  0.27 tokens/sec");
+  assert.equal(formatTokenTiming(16, 16_000), "16 token(s) in 16.0s  1.00 tokens/sec");
+  assert.equal(formatTokenTiming(0, 1000), "0 token(s) in 1.0s  0.00 tokens/sec");
+  assert.equal(formatTokenTiming(8, 0), "8 token(s) in 0.0s");
 });
 
 test("parseArgs --help", () => {
@@ -14,6 +26,9 @@ test("parseArgs --help", () => {
   assert.match(HELP, /--n <int>/);
   assert.match(HELP, /--top-k/);
   assert.match(HELP, /--seed/);
+  assert.match(HELP, /--system/);
+  assert.match(HELP, /--interactive/);
+  assert.match(HELP, /--no-think/);
 });
 
 test("parseArgs defaults and values", () => {
@@ -27,6 +42,9 @@ test("parseArgs defaults and values", () => {
   assert.equal(args.info, false);
   assert.equal(args.dumpLogits, false);
   assert.equal(args.ids, false);
+  assert.equal(args.interactive, false);
+  assert.equal(args.noThink, false);
+  assert.equal(args.system, undefined);
   assert.equal(args.nCtx, undefined);
 });
 
@@ -71,4 +89,64 @@ test("parseArgs dump-logits, n-ctx, stop-after-layer, ids", () => {
 
 test("parseArgs rejects unknown flags", () => {
   assert.throws(() => parseArgs(["--nope"]), /unknown argument/);
+});
+
+test("parseArgs --system --interactive --no-think", () => {
+  const args = parseArgs([
+    "--model",
+    "m.gguf",
+    "--system",
+    "You are helpful.",
+    "--prompt",
+    "Hi",
+    "--interactive",
+    "--no-think",
+  ]);
+  assert.equal(args.system, "You are helpful.");
+  assert.equal(args.interactive, true);
+  assert.equal(args.noThink, true);
+  assert.equal(parseArgs(["-i"]).interactive, true);
+  assert.throws(() => parseArgs(["--system"]), /--system requires a value/);
+});
+
+test("cli --no-think and --system require chat mode", () => {
+  const noThink = spawnSync(
+    process.execPath,
+    [cliPath, "--model", "m.gguf", "--prompt", "Hi", "--no-think"],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(noThink.status, 0);
+  assert.match(noThink.stderr, /--no-think requires --system or --interactive/);
+
+  const systemOnly = spawnSync(process.execPath, [cliPath, "--model", "m.gguf", "--system", "Be brief."], {
+    encoding: "utf8",
+  });
+  assert.notEqual(systemOnly.status, 0);
+  assert.match(systemOnly.stderr, /--system requires --prompt or --interactive/);
+});
+
+test("oneShotPrompt keeps --prompt raw unless --system is set", () => {
+  const raw = parseArgs(["--model", "m.gguf", "--prompt", "Hello"]);
+  assert.equal(oneShotPrompt(raw, "Hello"), "Hello");
+
+  const chat = parseArgs(["--model", "m.gguf", "--system", "Be brief.", "--prompt", "Hello"]);
+  assert.equal(
+    oneShotPrompt(chat, "Hello"),
+    applyChatTemplate([
+      { role: "system", content: "Be brief." },
+      { role: "user", content: "Hello" },
+    ]),
+  );
+
+  const quiet = parseArgs(["--system", "Be brief.", "--prompt", "Hello", "--no-think"]);
+  assert.equal(
+    oneShotPrompt(quiet, "Hello"),
+    applyChatTemplate(
+      [
+        { role: "system", content: "Be brief." },
+        { role: "user", content: "Hello" },
+      ],
+      { enableThinking: false },
+    ),
+  );
 });

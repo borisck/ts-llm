@@ -1,13 +1,21 @@
 /**
- * Thin argv front-end: --info, and --prompt → generate.
+ * Thin argv front-end: --info, raw --prompt, and optional Qwen3 ChatML.
  */
 
+import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import v8 from "node:v8";
 
+import { applyChatTemplate, type ChatMessage } from "./chat.ts";
 import { formatGgufInfo } from "./gguf/info.ts";
 import { openGguf } from "./gguf/reader.ts";
-import { generate, DEFAULT_N_CTX, load, logitsForPrompt } from "./index.ts";
+import {
+  generate,
+  DEFAULT_N_CTX,
+  load,
+  logitsForPrompt,
+  type LoadedModel,
+} from "./index.ts";
 import { argmax, logitsDigest, topK } from "./sample.ts";
 import type { Tokenizer } from "./tokenizer/bpe.ts";
 
@@ -16,16 +24,24 @@ export const HELP = `ts-llm — pure TypeScript LLM inference
 Usage:
   ts-llm --help
   ts-llm --model <path> --info
-  ts-llm --model <path> --prompt <text> [--n <int>] [--ids] [--n-ctx <int>] [--dump-logits]
+  ts-llm --model <path> --prompt <text> [options]
+  ts-llm --model <path> --prompt <text> --system <text> [options]
+  ts-llm --model <path> --interactive [--system <text>] [--prompt <text>] [options]
 
 Load dequantizes Q8_0 weights to f32 (~2.4 GB for Qwen3-0.6B). Run with
   node --max-old-space-size=8192
 or npm run cli -- ...
 
+--prompt alone is raw bytes (no chat template), for greedy identity vs llama.cpp.
+--system and --interactive wrap turns in hardcoded Qwen3 ChatML.
+
 Options:
   --model <path>           Path to a GGUF file
-  --prompt <text>          Raw prompt (no chat template)
-  --n <int>                Tokens to generate (default: 16)
+  --prompt <text>          Raw prompt, or user turn with --system/--interactive
+  --system <text>          System message; applies Qwen3 ChatML
+  --interactive            Chat REPL (ChatML). /exit to quit, /reset to clear
+  --no-think               Disable Qwen3 thinking (empty <think> block)
+  --n <int>                Tokens to generate (default: 16; raise this for chat)
   --ids                    Print generated token ids instead of decoded text
   --temp <float>           Temperature (default: 0 = greedy)
   --top-k <int>            Sample from the k highest logits (default: 0 = all)
@@ -42,8 +58,11 @@ export type CliArgs = {
   info: boolean;
   dumpLogits: boolean;
   ids: boolean;
+  interactive: boolean;
+  noThink: boolean;
   model: string | undefined;
   prompt: string | undefined;
+  system: string | undefined;
   n: number;
   temp: number;
   topK: number;
@@ -58,8 +77,11 @@ export function parseArgs(argv: string[]): CliArgs {
     info: false,
     dumpLogits: false,
     ids: false,
+    interactive: false,
+    noThink: false,
     model: undefined,
     prompt: undefined,
+    system: undefined,
     n: 16,
     temp: 0,
     topK: 0,
@@ -99,6 +121,16 @@ export function parseArgs(argv: string[]): CliArgs {
         break;
       case "--prompt":
         args.prompt = take("--prompt");
+        break;
+      case "--system":
+        args.system = take("--system");
+        break;
+      case "--interactive":
+      case "-i":
+        args.interactive = true;
+        break;
+      case "--no-think":
+        args.noThink = true;
         break;
       case "--n":
         args.n = Number(take("--n"));
@@ -171,8 +203,54 @@ function formatIds(ids: readonly number[]): string {
   return `[${ids.join(", ")}]`;
 }
 
+/** `12 token(s) in 45.0s  0.27 tokens/sec`. Omits the rate if elapsed is 0. */
+export function formatTokenTiming(n: number, elapsedMs: number): string {
+  const sec = elapsedMs / 1000;
+  const line = `${n} token(s) in ${sec.toFixed(1)}s`;
+  if (elapsedMs <= 0) return line;
+  return `${line}  ${(n / sec).toFixed(2)} tokens/sec`;
+}
+
 function heapLimitMb(): number {
   return v8.getHeapStatistics().heap_size_limit / (1024 * 1024);
+}
+
+function warnHeap(): void {
+  const limit = heapLimitMb();
+  if (limit < 4000) {
+    console.error(
+      `ts-llm: heap limit is ${limit.toFixed(0)} MB; use node --max-old-space-size=8192 (Q8_0 dequant is ~2.4 GB)`,
+    );
+  }
+}
+
+function loadModel(model: string, nCtx: number | undefined): LoadedModel {
+  warnHeap();
+  const t0 = Date.now();
+  const loaded = load(model, {
+    nCtx,
+    onProgress: (p) => {
+      if (process.stderr.isTTY) {
+        process.stderr.write(`\rloading weights ${p.done}/${p.total}`.padEnd(40));
+      }
+    },
+  });
+  if (process.stderr.isTTY) process.stderr.write("\r".padEnd(40) + "\r");
+  process.stderr.write(
+    `loaded ${loaded.config.name ?? "qwen3"} in ${((Date.now() - t0) / 1000).toFixed(1)}s  n_ctx=${loaded.nCtx}\n`,
+  );
+  return loaded;
+}
+
+export function oneShotPrompt(args: CliArgs, user: string): string {
+  if (args.system === undefined) return user;
+  return applyChatTemplate(
+    [
+      { role: "system", content: args.system },
+      { role: "user", content: user },
+    ],
+    { enableThinking: !args.noThink },
+  );
 }
 
 async function runPrompt(args: CliArgs): Promise<void> {
@@ -186,35 +264,19 @@ async function runPrompt(args: CliArgs): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const limit = heapLimitMb();
-  if (limit < 4000) {
-    console.error(
-      `ts-llm: heap limit is ${limit.toFixed(0)} MB; use node --max-old-space-size=8192 (Q8_0 dequant is ~2.4 GB)`,
-    );
-  }
 
-  const t0 = Date.now();
-  const loaded = load(args.model, {
-    nCtx: args.nCtx,
-    onProgress: (p) => {
-      if (process.stderr.isTTY) {
-        process.stderr.write(`\rloading weights ${p.done}/${p.total}`.padEnd(40));
-      }
-    },
-  });
-  if (process.stderr.isTTY) process.stderr.write("\r".padEnd(40) + "\r");
-  process.stderr.write(
-    `loaded ${loaded.config.name ?? "qwen3"} in ${((Date.now() - t0) / 1000).toFixed(1)}s  n_ctx=${loaded.nCtx}\n`,
-  );
+  const loaded = loadModel(args.model, args.nCtx);
+  const prompt = oneShotPrompt(args, args.prompt);
+  if (args.system !== undefined) {
+    process.stderr.write(`chat template: Qwen3 ChatML  think=${args.noThink ? "off" : "on"}\n`);
+  }
 
   process.stderr.write("running prefill...\n");
   const t1 = Date.now();
-  const promptLogits = logitsForPrompt(loaded, args.prompt, {
+  const promptLogits = logitsForPrompt(loaded, prompt, {
     stopAfterLayer: args.stopAfterLayer,
   });
-  process.stderr.write(
-    `prefill ${promptLogits.tokens.length} token(s) in ${((Date.now() - t1) / 1000).toFixed(1)}s\n`,
-  );
+  process.stderr.write(`prefill ${formatTokenTiming(promptLogits.tokens.length, Date.now() - t1)}\n`);
   process.stderr.write(`prompt tokens (${promptLogits.tokens.length}): ${formatIds(promptLogits.tokens)}\n`);
 
   if (args.dumpLogits) {
@@ -234,7 +296,7 @@ async function runPrompt(args: CliArgs): Promise<void> {
   // overwrite streamed pieces. Only show a decode spinner when stdout is piped.
   const decodeProgress = process.stderr.isTTY && !process.stdout.isTTY;
   let produced = 0;
-  for await (const tok of generate(loaded, args.prompt, {
+  for await (const tok of generate(loaded, prompt, {
     n: args.n,
     temp: args.temp,
     topK: args.topK,
@@ -255,7 +317,97 @@ async function runPrompt(args: CliArgs): Promise<void> {
   } else {
     process.stdout.write("\n");
   }
-  process.stderr.write(`generated ${ids.length} token(s) in ${((Date.now() - t2) / 1000).toFixed(1)}s\n`);
+  process.stderr.write(`generated ${formatTokenTiming(ids.length, Date.now() - t2)}\n`);
+}
+
+function baseMessages(system: string | undefined): ChatMessage[] {
+  return system === undefined ? [] : [{ role: "system", content: system }];
+}
+
+async function generateTurn(
+  loaded: LoadedModel,
+  args: CliArgs,
+  messages: ChatMessage[],
+): Promise<string> {
+  const prompt = applyChatTemplate(messages, { enableThinking: !args.noThink });
+  process.stderr.write("running prefill...\n");
+  const t1 = Date.now();
+  const promptLogits = logitsForPrompt(loaded, prompt, {
+    stopAfterLayer: args.stopAfterLayer,
+  });
+  process.stderr.write(`prefill ${formatTokenTiming(promptLogits.tokens.length, Date.now() - t1)}\n`);
+
+  let text = "";
+  let nTok = 0;
+  const t2 = Date.now();
+  for await (const tok of generate(loaded, prompt, {
+    n: args.n,
+    temp: args.temp,
+    topK: args.topK,
+    seed: args.seed,
+    stopAfterLayer: args.stopAfterLayer,
+    promptLogits,
+  })) {
+    nTok++;
+    text += tok.piece;
+    process.stdout.write(tok.piece);
+  }
+  if (!text.endsWith("\n")) process.stdout.write("\n");
+  process.stderr.write(`generated ${formatTokenTiming(nTok, Date.now() - t2)}\n`);
+  return text;
+}
+
+async function runInteractive(args: CliArgs): Promise<void> {
+  if (args.model === undefined) {
+    console.error("ts-llm: --interactive requires --model <path>");
+    process.exitCode = 1;
+    return;
+  }
+
+  const loaded = loadModel(args.model, args.nCtx);
+  process.stderr.write(
+    `chat template: Qwen3 ChatML  think=${args.noThink ? "off" : "on"}  /exit to quit, /reset to clear\n`,
+  );
+
+  const messages = baseMessages(args.system);
+  const rl = createInterface({
+    input: process.stdin,
+    output: process.stderr,
+    terminal: process.stdin.isTTY,
+  });
+
+  const turn = async (user: string): Promise<void> => {
+    messages.push({ role: "user", content: user });
+    const reply = await generateTurn(loaded, args, messages);
+    messages.push({ role: "assistant", content: reply });
+  };
+
+  try {
+    if (args.prompt !== undefined && args.prompt.length > 0) {
+      process.stderr.write(`> ${args.prompt}\n`);
+      await turn(args.prompt);
+    }
+    for (;;) {
+      let line: string;
+      try {
+        line = await rl.question("> ");
+      } catch {
+        break;
+      }
+      const trimmed = line.trim();
+      if (trimmed === "/exit" || trimmed === "/quit") break;
+      if (trimmed === "/reset") {
+        messages.length = 0;
+        messages.push(...baseMessages(args.system));
+        process.stderr.write("history cleared\n");
+        continue;
+      }
+      if (trimmed === "") continue;
+      await turn(line);
+    }
+  } finally {
+    rl.close();
+  }
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
@@ -291,6 +443,28 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return;
   }
 
+  if (args.noThink && args.system === undefined && !args.interactive) {
+    console.error("ts-llm: --no-think requires --system or --interactive");
+    process.exitCode = 1;
+    return;
+  }
+  if (args.system !== undefined && args.prompt === undefined && !args.interactive) {
+    console.error("ts-llm: --system requires --prompt or --interactive");
+    process.exitCode = 1;
+    return;
+  }
+
+  if (args.interactive) {
+    try {
+      await runInteractive(args);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`ts-llm: ${message}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   if (args.prompt !== undefined) {
     try {
       await runPrompt(args);
@@ -302,7 +476,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return;
   }
 
-  console.error("ts-llm: need --info or --prompt");
+  console.error("ts-llm: need --info, --prompt, or --interactive");
   process.exitCode = 1;
 }
 
