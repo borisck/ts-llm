@@ -1,0 +1,117 @@
+{
+  "model": "Qwen3-0.6B-Q8_0.gguf",
+  "source": "GGUF vocab/merges; llama.cpp unicode_split_qwen2; GPT-2 byte-level BPE; parse_special=true; add_bos=false",
+  "cases": [
+    {
+      "text": "",
+      "ids": []
+    },
+    {
+      "text": "Hello",
+      "ids": [
+        9707
+      ]
+    },
+    {
+      "text": " Hello",
+      "ids": [
+        21927
+      ]
+    },
+    {
+      "text": "你好世界",
+      "ids": [
+        108386,
+        99489
+      ]
+    },
+    {
+      "text": "Hello 👋",
+      "ids": [
+        9707,
+        61804,
+        233
+      ]
+    },
+    {
+      "text": "<|im_start|>user",
+      "ids": [
+        151644,
+        872
+      ]
+    },
+    {
+      "text": "Hello\nWorld\n",
+      "ids": [
+        9707,
+        198,
+        10134,
+        198
+      ]
+    },
+    {
+      "text": "It's a test.",
+      "ids": [
+        2132,
+        594,
+        264,
+        1273,
+        13
+      ]
+    },
+    {
+      "text": "<|im_start|>user\n你好\n<|im_end|>",
+      "ids": [
+        151644,
+        872,
+        198,
+        108386,
+        198,
+        151645
+      ]
+    },
+    {
+      "text": "  spaces  ",
+      "ids": [
+        220,
+        12621,
+        256
+      ]
+    },
+    {
+      "text": "😀🎉",
+      "ids": [
+        141334,
+        144841
+      ]
+    },
+    {
+      "text": "The capital of France is",
+      "ids": [
+        785,
+        6722,
+        315,
+        9625,
+        374
+      ]
+    },
+    {
+      "text": "Hello, my name is",
+      "ids": [
+        9707,
+        11,
+        847,
+        829,
+        374
+      ]
+    },
+    {
+      "text": "<think>abc</think>",
+      "ids": [
+        151667,
+        13683,
+        151668
+      ]
+    }
+  ]
+}
