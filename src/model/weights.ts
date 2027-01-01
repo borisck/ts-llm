@@ -1,3 +1,11 @@
+import {
+  findTensor,
+  readTensorData,
+  requireTensor,
+  type GgufFile,
+} from "../gguf/reader.ts";
+import { elementCount } from "../gguf/types.ts";
+import { dequantTensor } from "../quant/dequant.ts";
 import type { Qwen3Config } from "./config.ts";
 
 /**
@@ -160,4 +168,86 @@ export function allocQwen3Weights(
     output: tokenEmbd,
     layers,
   };
+}
+
+export type WeightLoadProgress = {
+  done: number;
+  total: number;
+  name: string;
+};
+
+export type LoadWeightsOptions = {
+  onProgress?: (p: WeightLoadProgress) => void;
+};
+
+function requireShape(name: string, shape: readonly number[], expected: readonly number[]): void {
+  if (shape.length !== expected.length) {
+    throw new Error(
+      `${name}: ${shape.length} dims [${shape.join(", ")}], expected [${expected.join(", ")}]`,
+    );
+  }
+  for (let i = 0; i < expected.length; i++) {
+    if (shape[i] !== expected[i]) {
+      throw new Error(`${name}: shape [${shape.join(", ")}] != [${expected.join(", ")}]`);
+    }
+  }
+}
+
+/**
+ * Dequantize every Qwen3 weight to f32. GGUF dims are innermost-first, which
+ * is already row-major `[rows, cols]` for `gemv`. Missing `output.weight`
+ * ties the lm_head to `token_embd` (Qwen3-0.6B).
+ */
+export function loadQwen3Weights(
+  file: GgufFile,
+  config: Qwen3Config,
+  opts: LoadWeightsOptions = {},
+): Qwen3Weights {
+  validateQwen3Config(config);
+  const nEmbd = config.embeddingLength;
+  const nFf = config.feedForwardLength;
+  const nQ = qDim(config);
+  const nKv = kvDim(config);
+  const headDim = config.keyLength;
+  const vocab = config.vocabSize;
+  const nLayer = config.blockCount;
+
+  const hasOutput = findTensor(file, "output.weight") !== undefined;
+  const total = 2 + (hasOutput ? 1 : 0) + nLayer * 11;
+  let done = 0;
+
+  const load = (name: string, shape: readonly number[]): Float32Array => {
+    const info = requireTensor(file, name);
+    requireShape(name, info.shape, shape);
+    const data = dequantTensor(readTensorData(file, name), info.type, elementCount(shape));
+    done++;
+    opts.onProgress?.({ done, total, name });
+    return data;
+  };
+
+  const tokenEmbd = load("token_embd.weight", [nEmbd, vocab]);
+  const outputNorm = load("output_norm.weight", [nEmbd]);
+  const output = hasOutput ? load("output.weight", [nEmbd, vocab]) : tokenEmbd;
+
+  const layers: Qwen3LayerWeights[] = [];
+  for (let i = 0; i < nLayer; i++) {
+    const p = `blk.${i}`;
+    layers.push({
+      attnNorm: load(`${p}.attn_norm.weight`, [nEmbd]),
+      wq: load(`${p}.attn_q.weight`, [nEmbd, nQ]),
+      wk: load(`${p}.attn_k.weight`, [nEmbd, nKv]),
+      wv: load(`${p}.attn_v.weight`, [nEmbd, nKv]),
+      wo: load(`${p}.attn_output.weight`, [nQ, nEmbd]),
+      qNorm: load(`${p}.attn_q_norm.weight`, [headDim]),
+      kNorm: load(`${p}.attn_k_norm.weight`, [headDim]),
+      ffnNorm: load(`${p}.ffn_norm.weight`, [nEmbd]),
+      ffnGate: load(`${p}.ffn_gate.weight`, [nEmbd, nFf]),
+      ffnUp: load(`${p}.ffn_up.weight`, [nEmbd, nFf]),
+      ffnDown: load(`${p}.ffn_down.weight`, [nFf, nEmbd]),
+    });
+  }
+
+  const weights: Qwen3Weights = { tokenEmbd, outputNorm, output, layers };
+  validateQwen3Weights(config, weights);
+  return weights;
 }

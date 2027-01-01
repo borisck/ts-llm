@@ -37,3 +37,15 @@ export function f16LeToF32(bytes: Uint8Array, byteOffset = 0): number {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return f16ToF32(view.getUint16(byteOffset, true));
 }
+
+/** Dequantize packed little-endian f16 weights into `out`. */
+export function dequantF16(src: Uint8Array, out: Float32Array): void {
+  const n = out.length;
+  if (src.byteLength < n * 2) {
+    throw new Error(`f16 src is ${src.byteLength} bytes, need ${n * 2}`);
+  }
+  const view = new DataView(src.buffer, src.byteOffset, src.byteLength);
+  for (let i = 0; i < n; i++) {
+    out[i] = f16ToF32(view.getUint16(i * 2, true));
+  }
+}

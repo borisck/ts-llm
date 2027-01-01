@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 
+import { parseGgufBytes } from "../src/gguf/reader.ts";
+import { GgmlType } from "../src/gguf/types.ts";
+import { load } from "../src/index.ts";
 import type { MathBackend } from "../src/math/backend.ts";
 import { gemv, naiveBackend, rmsNorm, ropeNeoX } from "../src/math/naive.ts";
-import type { Qwen3Config } from "../src/model/config.ts";
+import { qwen3ConfigFromGguf, type Qwen3Config } from "../src/model/config.ts";
 import { createKvCache, kvBytesPerToken, kvOffset } from "../src/model/kv-cache.ts";
-import { createQwen3Model, forward } from "../src/model/qwen3.ts";
-import { allocQwen3Weights, qDim, kvDim, validateQwen3Weights } from "../src/model/weights.ts";
+import { createQwen3Model, forward, prefill } from "../src/model/qwen3.ts";
+import { allocQwen3Weights, loadQwen3Weights, qDim, kvDim, validateQwen3Weights } from "../src/model/weights.ts";
+import { argmax, topK } from "../src/sample.ts";
+import { encodeGguf } from "./helpers/gguf-encode.ts";
 
 /** Phase 5 tiny net: Qwen3-shaped, not a real GGUF. */
 function tinyConfig(overrides: Partial<Qwen3Config> = {}): Qwen3Config {
@@ -209,4 +217,149 @@ test("tiny net: NeoX RoPE at pos=1 is not interleaved", () => {
   ropeNeoX(neo, 1, 8, 1, 10_000);
   ropeInterleaved(inter, 1, 8, 1, 10_000);
   assert.ok(maxAbsDiff(neo, inter) > 0.1);
+});
+
+function f32Payload(data: Float32Array): Uint8Array {
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+}
+
+function tinyGguf(config = tinyConfig(), fill = tinyFill): Uint8Array {
+  const w = allocQwen3Weights(config, fill);
+  const nEmbd = config.embeddingLength;
+  const nQ = qDim(config);
+  const nKv = kvDim(config);
+  const layer = w.layers[0];
+  if (layer === undefined) throw new Error("missing layer");
+  const tokens = Array.from({ length: config.vocabSize }, (_, i) => `t${i}`);
+  return encodeGguf({
+    kv: {
+      "general.architecture": "qwen3",
+      "general.name": "tiny-qwen3",
+      "qwen3.context_length": config.contextLength,
+      "qwen3.embedding_length": nEmbd,
+      "qwen3.block_count": config.blockCount,
+      "qwen3.feed_forward_length": config.feedForwardLength,
+      "qwen3.attention.head_count": config.headCount,
+      "qwen3.attention.head_count_kv": config.headCountKv,
+      "qwen3.attention.key_length": config.keyLength,
+      "qwen3.attention.value_length": config.valueLength,
+      "qwen3.rope.freq_base": { f32: config.ropeFreqBase },
+      "qwen3.attention.layer_norm_rms_epsilon": { f32: config.rmsNormEps },
+      "qwen3.vocab_size": config.vocabSize,
+      "tokenizer.ggml.model": "gpt2",
+      "tokenizer.ggml.pre": "qwen2",
+      "tokenizer.ggml.tokens": tokens,
+      "tokenizer.ggml.merges": [],
+      "tokenizer.ggml.add_bos_token": false,
+    },
+    tensors: [
+      { name: "token_embd.weight", type: GgmlType.F32, shape: [nEmbd, config.vocabSize], data: f32Payload(w.tokenEmbd) },
+      { name: "output_norm.weight", type: GgmlType.F32, shape: [nEmbd], data: f32Payload(w.outputNorm) },
+      { name: "blk.0.attn_norm.weight", type: GgmlType.F32, shape: [nEmbd], data: f32Payload(layer.attnNorm) },
+      { name: "blk.0.attn_q.weight", type: GgmlType.F32, shape: [nEmbd, nQ], data: f32Payload(layer.wq) },
+      { name: "blk.0.attn_k.weight", type: GgmlType.F32, shape: [nEmbd, nKv], data: f32Payload(layer.wk) },
+      { name: "blk.0.attn_v.weight", type: GgmlType.F32, shape: [nEmbd, nKv], data: f32Payload(layer.wv) },
+      { name: "blk.0.attn_output.weight", type: GgmlType.F32, shape: [nQ, nEmbd], data: f32Payload(layer.wo) },
+      { name: "blk.0.attn_q_norm.weight", type: GgmlType.F32, shape: [config.keyLength], data: f32Payload(layer.qNorm) },
+      { name: "blk.0.attn_k_norm.weight", type: GgmlType.F32, shape: [config.keyLength], data: f32Payload(layer.kNorm) },
+      { name: "blk.0.ffn_norm.weight", type: GgmlType.F32, shape: [nEmbd], data: f32Payload(layer.ffnNorm) },
+      { name: "blk.0.ffn_gate.weight", type: GgmlType.F32, shape: [nEmbd, config.feedForwardLength], data: f32Payload(layer.ffnGate) },
+      { name: "blk.0.ffn_up.weight", type: GgmlType.F32, shape: [nEmbd, config.feedForwardLength], data: f32Payload(layer.ffnUp) },
+      { name: "blk.0.ffn_down.weight", type: GgmlType.F32, shape: [config.feedForwardLength, nEmbd], data: f32Payload(layer.ffnDown) },
+    ],
+  });
+}
+
+test("load F32 tiny GGUF matches the numeric fixture (tied head)", () => {
+  const gguf = parseGgufBytes(tinyGguf());
+  const config = qwen3ConfigFromGguf(gguf);
+  const weights = loadQwen3Weights(gguf, config);
+  assert.equal(weights.output, weights.tokenEmbd);
+  const model = createQwen3Model(config, weights);
+  const cache = createKvCache(config);
+  const logits = prefill(model, [3, 7], cache);
+  closeArr(logits, GOLDEN_LOGITS);
+});
+
+test("load() from a tiny GGUF file, stop-after-layer changes logits", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-llm-load-"));
+  const file = path.join(dir, "tiny.gguf");
+  try {
+    fs.writeFileSync(file, tinyGguf());
+    const loaded = load(file, { nCtx: 8 });
+    assert.equal(loaded.config.blockCount, 1);
+    assert.equal(loaded.nCtx, 8);
+    assert.equal(loaded.tokenizer.tokens.length, 16);
+
+    const full = Float32Array.from(
+      prefill(loaded.model, [3, 7], createKvCache(loaded.config, loaded.nCtx)),
+    );
+    const skipped = Float32Array.from(
+      prefill(loaded.model, [3, 7], createKvCache(loaded.config, loaded.nCtx), undefined, {
+        stopAfterLayer: -1,
+      }),
+    );
+    closeArr(full, GOLDEN_LOGITS);
+    assert.ok(maxAbsDiff(skipped, GOLDEN_LOGITS) > 1e-4, "skipping all layers should move logits");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadQwen3Weights rejects a transposed weight shape", () => {
+  const config = tinyConfig();
+  const w = allocQwen3Weights(config, tinyFill);
+  const layer = w.layers[0]!;
+  const nEmbd = config.embeddingLength;
+  const nQ = qDim(config);
+  const bytes = encodeGguf({
+    kv: {
+      "general.architecture": "qwen3",
+      "qwen3.context_length": config.contextLength,
+      "qwen3.embedding_length": nEmbd,
+      "qwen3.block_count": 1,
+      "qwen3.feed_forward_length": config.feedForwardLength,
+      "qwen3.attention.head_count": config.headCount,
+      "qwen3.attention.head_count_kv": config.headCountKv,
+      "qwen3.attention.key_length": config.keyLength,
+      "qwen3.attention.value_length": config.valueLength,
+      "qwen3.rope.freq_base": { f32: config.ropeFreqBase },
+      "qwen3.attention.layer_norm_rms_epsilon": { f32: config.rmsNormEps },
+      "qwen3.vocab_size": config.vocabSize,
+    },
+    tensors: [
+      { name: "token_embd.weight", type: GgmlType.F32, shape: [nEmbd, config.vocabSize], data: f32Payload(w.tokenEmbd) },
+      { name: "output_norm.weight", type: GgmlType.F32, shape: [nEmbd], data: f32Payload(w.outputNorm) },
+      { name: "blk.0.attn_norm.weight", type: GgmlType.F32, shape: [nEmbd], data: f32Payload(layer.attnNorm) },
+      { name: "blk.0.attn_q.weight", type: GgmlType.F32, shape: [nQ, nEmbd], data: f32Payload(layer.wq) },
+      { name: "blk.0.attn_k.weight", type: GgmlType.F32, shape: [nEmbd, kvDim(config)], data: f32Payload(layer.wk) },
+      { name: "blk.0.attn_v.weight", type: GgmlType.F32, shape: [nEmbd, kvDim(config)], data: f32Payload(layer.wv) },
+      { name: "blk.0.attn_output.weight", type: GgmlType.F32, shape: [nQ, nEmbd], data: f32Payload(layer.wo) },
+      { name: "blk.0.attn_q_norm.weight", type: GgmlType.F32, shape: [config.keyLength], data: f32Payload(layer.qNorm) },
+      { name: "blk.0.attn_k_norm.weight", type: GgmlType.F32, shape: [config.keyLength], data: f32Payload(layer.kNorm) },
+      { name: "blk.0.ffn_norm.weight", type: GgmlType.F32, shape: [nEmbd], data: f32Payload(layer.ffnNorm) },
+      { name: "blk.0.ffn_gate.weight", type: GgmlType.F32, shape: [nEmbd, config.feedForwardLength], data: f32Payload(layer.ffnGate) },
+      { name: "blk.0.ffn_up.weight", type: GgmlType.F32, shape: [nEmbd, config.feedForwardLength], data: f32Payload(layer.ffnUp) },
+      { name: "blk.0.ffn_down.weight", type: GgmlType.F32, shape: [config.feedForwardLength, nEmbd], data: f32Payload(layer.ffnDown) },
+    ],
+  });
+  const gguf = parseGgufBytes(bytes);
+  assert.throws(() => loadQwen3Weights(gguf, qwen3ConfigFromGguf(gguf)), /attn_q\.weight.*shape/);
+});
+
+test("argmax keeps the smallest index on a tie; topK is descending", () => {
+  const x = Float32Array.from([1, 5, 5, 3, 4]);
+  assert.equal(argmax(x), 1);
+  assert.deepEqual(topK(x, 3), [
+    { id: 1, logit: 5 },
+    { id: 2, logit: 5 },
+    { id: 4, logit: 4 },
+  ]);
+  assert.deepEqual(topK(x, 0), []);
+});
+
+test("prefill rejects an empty prompt", () => {
+  const config = tinyConfig();
+  const model = createQwen3Model(config, allocQwen3Weights(config, tinyFill));
+  assert.throws(() => prefill(model, [], createKvCache(config)), /prompt is empty/);
 });

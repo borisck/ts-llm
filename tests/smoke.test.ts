@@ -19,6 +19,25 @@ test("parseArgs defaults and values", () => {
   assert.equal(args.n, 8);
   assert.equal(args.temp, 0.5);
   assert.equal(args.info, false);
+  assert.equal(args.dumpLogits, false);
+  assert.equal(args.nCtx, undefined);
+});
+
+test("parseArgs dump-logits, n-ctx, stop-after-layer", () => {
+  const args = parseArgs([
+    "--model",
+    "m.gguf",
+    "--prompt",
+    "Hi",
+    "--dump-logits",
+    "--n-ctx",
+    "128",
+    "--stop-after-layer",
+    "3",
+  ]);
+  assert.equal(args.dumpLogits, true);
+  assert.equal(args.nCtx, 128);
+  assert.equal(args.stopAfterLayer, 3);
 });
 
 test("parseArgs rejects unknown flags", () => {

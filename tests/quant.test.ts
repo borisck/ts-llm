@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 
 import { openGguf, requireTensor, readTensorSlice } from "../src/gguf/reader.ts";
 import { GgmlType } from "../src/gguf/types.ts";
-import { f16ToF32 } from "../src/quant/f16.ts";
+import { dequantTensor } from "../src/quant/dequant.ts";
+import { dequantF16, f16ToF32 } from "../src/quant/f16.ts";
 import { copyF32 } from "../src/quant/f32.ts";
 import { BLOCK_Q8_0_BYTES, QK8_0, dequantRowQ8_0, q8_0RowBytes } from "../src/quant/q8_0.ts";
 
@@ -78,6 +79,25 @@ test("dequantRowQ8_0 is qs[i] * d per ggml block_q8_0", () => {
   for (let i = 0; i < QK8_0; i++) {
     assert.equal(out[i], (qs[i] ?? 0) * -1);
   }
+});
+
+test("dequantF16 and dequantTensor cover F16/F32/Q8_0", () => {
+  const f16 = new Uint8Array([0x00, 0x3c, 0x00, 0xbc]); // 1, -1
+  const out = new Float32Array(2);
+  dequantF16(f16, out);
+  assert.equal(out[0], 1);
+  assert.equal(out[1], -1);
+  assert.deepEqual([...dequantTensor(f16, GgmlType.F16, 2)], [1, -1]);
+
+  const f32 = new Uint8Array(new Float32Array([2.5, -4]).buffer);
+  assert.deepEqual([...dequantTensor(f32, GgmlType.F32, 2)], [2.5, -4]);
+
+  const qs = Int8Array.from({ length: QK8_0 }, (_, i) => i - 16);
+  const q8 = blockQ8_0(0x3c00, qs);
+  const qOut = dequantTensor(q8, GgmlType.Q8_0, QK8_0);
+  for (let i = 0; i < QK8_0; i++) assert.equal(qOut[i], (qs[i] ?? 0) * 1);
+
+  assert.throws(() => dequantTensor(new Uint8Array(1), GgmlType.Q4_K, 1), /Q4_K/);
 });
 
 test("dequantRowQ8_0 walks multiple blocks", () => {

@@ -58,6 +58,13 @@ export function createQwen3Model(
 
 export { createKvCache };
 
+export type ForwardOptions = {
+  /** Inclusive last layer to run (0-based). `-1` skips all blocks. */
+  stopAfterLayer?: number;
+  /** Compute lm_head logits. Default true. Prefill sets false until the last token. */
+  logits?: boolean;
+};
+
 function addInPlace(a: Float32Array, b: Float32Array): void {
   for (let i = 0; i < a.length; i++) {
     a[i] = (a[i] ?? 0) + (b[i] ?? 0);
@@ -137,6 +144,7 @@ export function forward(
   pos: number,
   cache: KvCache,
   out?: Float32Array,
+  opts?: ForwardOptions,
 ): Float32Array {
   const { config, weights, backend, scratch } = model;
   const nEmbd = config.embeddingLength;
@@ -172,7 +180,9 @@ export function forward(
 
   scratch.x.set(weights.tokenEmbd.subarray(token * nEmbd, token * nEmbd + nEmbd));
 
+  const lastLayer = opts?.stopAfterLayer ?? config.blockCount - 1;
   for (let layer = 0; layer < config.blockCount; layer++) {
+    if (layer > lastLayer) break;
     const w = weights.layers[layer];
     if (w === undefined) throw new Error(`missing layer ${layer}`);
 
@@ -201,7 +211,38 @@ export function forward(
     addInPlace(scratch.x, scratch.dx);
   }
 
+  if (opts?.logits === false) {
+    return logits;
+  }
+
   backend.rmsNorm(scratch.x, weights.outputNorm, eps, scratch.xn);
   backend.gemv(weights.output, vocab, nEmbd, scratch.xn, logits);
+  return logits;
+}
+
+/**
+ * Decode-shaped prefill: one forward per prompt token. Only the last position
+ * runs the tied lm_head. Returns last-position logits.
+ */
+export function prefill(
+  model: Qwen3Model,
+  tokens: readonly number[],
+  cache: KvCache,
+  out?: Float32Array,
+  opts?: ForwardOptions,
+): Float32Array {
+  if (tokens.length === 0) {
+    throw new Error("prompt is empty");
+  }
+  if (tokens.length > cache.nCtx) {
+    throw new Error(`prompt length ${tokens.length} exceeds n_ctx ${cache.nCtx}`);
+  }
+  let logits = out ?? model.scratch.logits;
+  for (let pos = 0; pos < tokens.length; pos++) {
+    const tok = tokens[pos];
+    if (tok === undefined) throw new Error(`missing token at pos ${pos}`);
+    const last = pos === tokens.length - 1;
+    logits = forward(model, tok, pos, cache, out, { ...opts, logits: last });
+  }
   return logits;
 }
