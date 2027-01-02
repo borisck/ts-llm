@@ -9,7 +9,19 @@
   </head>
   <body>
     <header>
-      <div class="brand">ts-llm</div>
+      <div class="brand">ts-llm <span class="mode">live</span></div>
+      <div class="prompt-edit">
+        <label>canned
+          <select id="canned">
+            <option value="3,7">[3, 7] golden</option>
+            <option value="3,8">[3, 8]</option>
+            <option value="0,1">[0, 1]</option>
+            <option value="">custom</option>
+          </select>
+        </label>
+        <label>t0 <select id="tok0"></select></label>
+        <label>t1 <select id="tok1"></select></label>
+      </div>
       <div id="prompt" class="prompt"></div>
       <div id="meta" class="meta"></div>
       <div id="checksum" class="checksum">loading…</div>
@@ -17,6 +29,8 @@
         <button type="button" id="reset">Reset</button>
         <button type="button" id="back">Step back</button>
         <button type="button" id="step">Step</button>
+        <button type="button" id="into">Step into</button>
+        <button type="button" id="out">Step out</button>
         <button type="button" id="play">Play</button>
         <label class="speed">speed <input id="hz" type="range" min="1" max="12" value="4" /> <span id="hz-val">4 Hz</span></label>
       </div>

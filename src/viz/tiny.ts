@@ -1,6 +1,7 @@
 /**
  * Phase 5 tiny net used as the visualisation teaching surface.
- * Shared by tests and the V1 recorder. Not imported by `forward()`.
+ * Shared by tests, the V1 recorder, and the V2 in-tab bundle.
+ * Not imported by `forward()`.
  */
 import type { Qwen3Config } from "../model/config.ts";
 

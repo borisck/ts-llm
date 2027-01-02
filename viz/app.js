@@ -1,3 +1,5 @@
+import { runTinyTrace, softmaxFrames } from "./tiny-engine.js";
+
 const PIPELINE = [
   "embed",
   "rms_attn",
@@ -100,6 +102,8 @@ let trace = null;
 let index = 0;
 let playing = false;
 let timer = 0;
+/** @type {{ kind: "gemv", row: number } | { kind: "softmax", frame: number } | null} */
+let into = null;
 
 function fmt(v, digits = 4) {
   if (!Number.isFinite(v)) return String(v);
@@ -148,8 +152,17 @@ function eventAt() {
 }
 
 function startIndex() {
-  const i = trace.events.findIndex((e) => e.pos === 1);
+  const pos = Math.max(0, trace.tokens.length - 1);
+  const i = trace.events.findIndex((e) => e.pos === pos);
   return i < 0 ? 0 : i;
+}
+
+function isGoldenTokens() {
+  return trace.tokens.length === 2 && trace.tokens[0] === 3 && trace.tokens[1] === 7;
+}
+
+function canStepInto(ev) {
+  return Boolean(ev?.gemv) || ev?.op === "gqa";
 }
 
 function lmHeadLogits() {
@@ -258,6 +271,89 @@ function drawPairs(ctx, x, y, w, h, q, heads, dim, title) {
   }
 }
 
+function drawGemvInto(ctx, pad, innerW, innerH, gemv, row) {
+  const { rows, cols, A, x, y } = gemv;
+  const titleH = 18;
+  const yH = 36;
+  const xH = 36;
+  const gap = 18;
+  const gridH = innerH - titleH - yH - xH - gap * 2;
+  const aScale = absMax(A);
+  const xScale = absMax(x);
+  const yScale = absMax(y);
+  drawHeatmap(
+    ctx,
+    pad,
+    pad + titleH,
+    innerW,
+    gridH,
+    A,
+    [rows, cols],
+    aScale,
+    `A [${rows}, ${cols}]  row ${row}   y[r] = Σ_c A[r,c] x[c]`,
+  );
+  const rh = gridH / rows;
+  ctx.strokeStyle = "#e0b040";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(pad, pad + titleH + row * rh, innerW, Math.max(rh, 2));
+  ctx.lineWidth = 1;
+  drawHeatmap(ctx, pad, pad + titleH + gridH + gap, innerW, xH, x, [cols], xScale, "x");
+  const partial = new Float32Array(rows);
+  for (let r = 0; r <= row; r++) {
+    let sum = 0;
+    const off = r * cols;
+    for (let c = 0; c < cols; c++) sum += (A[off + c] ?? 0) * (x[c] ?? 0);
+    partial[r] = Math.fround(sum);
+  }
+  drawHeatmap(
+    ctx,
+    pad,
+    pad + titleH + gridH + gap + xH + gap,
+    innerW,
+    yH,
+    partial,
+    [rows],
+    yScale,
+    `y  rows 0..${row} of ${rows - 1}   y[${row}] = ${fmt(partial[row] ?? 0, 6)}`,
+  );
+}
+
+function drawSoftmaxInto(ctx, pad, innerW, innerH, ev, frame) {
+  const scores = ev.tensors["scores"];
+  const [nHead, seq] = scores.shape;
+  const frames = softmaxFrames(scores.data, nHead, seq);
+  const cur = frames[frame];
+  const labels = {
+    raw: "raw scores (q·k)/√d",
+    shift: "subtract per-head max",
+    exp: "exp(shifted)",
+    probs: "divide by sum → softmax",
+  };
+  const scale = cur.name === "probs" ? 1 : Math.max(absMax(cur.data), 1e-6);
+  drawHeatmap(
+    ctx,
+    pad,
+    pad + 8,
+    innerW,
+    innerH * 0.45,
+    cur.data,
+    scores.shape,
+    scale,
+    `${labels[cur.name]}  frame ${frame + 1}/4  ${JSON.stringify(scores.shape)}`,
+  );
+  drawBars(
+    ctx,
+    pad,
+    pad + innerH * 0.58,
+    innerW,
+    innerH * 0.38,
+    cur.data,
+    scale,
+    -1,
+    "flattened heads × pos",
+  );
+}
+
 function drawStage(ev) {
   const canvas = $("canvas");
   const { ctx, w, h } = fitCanvas(canvas);
@@ -266,6 +362,15 @@ function drawStage(ev) {
   const innerW = w - pad * 2;
   const innerH = h - pad * 2;
   const scaleX = residualScale(ev.pos);
+
+  if (into?.kind === "gemv" && ev.gemv) {
+    drawGemvInto(ctx, pad, innerW, innerH, ev.gemv, into.row);
+    return;
+  }
+  if (into?.kind === "softmax" && ev.op === "gqa") {
+    drawSoftmaxInto(ctx, pad, innerW, innerH, ev, into.frame);
+    return;
+  }
 
   const tensor = (name) => ev.tensors[name];
 
@@ -417,6 +522,18 @@ function renderNumbers(ev) {
     ["src", info.src],
   ];
   if (primary?.hash) rows.splice(5, 0, ["hash", primary.hash]);
+  if (into?.kind === "gemv" && ev.gemv) {
+    const g = ev.gemv;
+    let sum = 0;
+    const off = into.row * g.cols;
+    for (let c = 0; c < g.cols; c++) sum += (g.A[off + c] ?? 0) * (g.x[c] ?? 0);
+    sum = Math.fround(sum);
+    rows.push(["into", `GEMV row ${into.row} / ${g.rows - 1}`]);
+    rows.push(["y[row]", fmt(sum, 6)]);
+  }
+  if (into?.kind === "softmax") {
+    rows.push(["into", `softmax ${["raw", "shift", "exp", "probs"][into.frame]}  ${into.frame + 1}/4`]);
+  }
 
   let extra = "";
   if (ev.op === "lm_head" || ev.op === "sample") {
@@ -469,7 +586,10 @@ function renderHeader(ev) {
   const logits = lmHeadLogits();
   const diff = logits ? maxAbs(logits, trace.goldenLogits) : Infinity;
   const el = $("checksum");
-  if (diff <= 1e-5) {
+  if (!isGoldenTokens()) {
+    el.className = "checksum custom";
+    el.textContent = `custom tokens  L∞ vs golden ${Number.isFinite(diff) ? diff.toExponential(2) : "—"}`;
+  } else if (diff <= 1e-5) {
     el.className = "checksum ok";
     el.textContent = `GOLDEN_LOGITS match  L∞ ${diff === 0 ? "0" : diff.toExponential(2)}`;
   } else {
@@ -498,15 +618,63 @@ function render() {
   renderNumbers(ev);
   drawStage(ev);
   renderFooter(ev);
-  $("back").disabled = index <= 0;
+  $("back").disabled = index <= 0 && !into;
   $("step").disabled = index >= trace.events.length - 1;
+  $("into").disabled = !canStepInto(ev) || intoDone(ev);
+  $("out").disabled = !into;
   $("play").textContent = playing ? "Pause" : "Play";
 }
 
+function intoDone(ev) {
+  if (into?.kind === "gemv" && ev.gemv) return into.row >= ev.gemv.rows - 1;
+  if (into?.kind === "softmax") return into.frame >= 3;
+  return false;
+}
+
 function go(i) {
+  into = null;
   index = Math.max(0, Math.min(trace.events.length - 1, i));
   if (index === trace.events.length - 1 && playing) stopPlay();
   render();
+}
+
+function stepInto() {
+  const ev = eventAt();
+  if (ev?.gemv) {
+    if (!into || into.kind !== "gemv") into = { kind: "gemv", row: 0 };
+    else if (into.row < ev.gemv.rows - 1) into = { kind: "gemv", row: into.row + 1 };
+    render();
+    return;
+  }
+  if (ev?.op === "gqa") {
+    if (!into || into.kind !== "softmax") into = { kind: "softmax", frame: 0 };
+    else if (into.frame < 3) into = { kind: "softmax", frame: into.frame + 1 };
+    render();
+  }
+}
+
+function stepOut() {
+  into = null;
+  render();
+}
+
+function stepBack() {
+  if (into?.kind === "gemv" && into.row > 0) {
+    into = { kind: "gemv", row: into.row - 1 };
+    render();
+    return;
+  }
+  if (into?.kind === "softmax" && into.frame > 0) {
+    into = { kind: "softmax", frame: into.frame - 1 };
+    render();
+    return;
+  }
+  if (into) {
+    into = null;
+    render();
+    return;
+  }
+  go(index - 1);
 }
 
 function stopPlay() {
@@ -551,24 +719,49 @@ function jumpToOp(op) {
   }
 }
 
-async function main() {
+function fillTokenSelects(t0, t1) {
+  for (const [id, value] of [
+    ["tok0", t0],
+    ["tok1", t1],
+  ]) {
+    const el = $(id);
+    el.innerHTML = Array.from({ length: 16 }, (_, i) => `<option value="${i}">t${i}</option>`).join("");
+    el.value = String(value);
+  }
+  const canned = $("canned");
+  const key = `${t0},${t1}`;
+  canned.value = [...canned.options].some((o) => o.value === key) ? key : "";
+}
+
+function rerun() {
+  stopPlay();
+  into = null;
+  const t0 = Number($("tok0").value);
+  const t1 = Number($("tok1").value);
   try {
-    const res = await fetch("trace-tiny.json");
-    if (!res.ok) throw new Error(`fetch trace-tiny.json: ${res.status}`);
-    trace = await res.json();
+    trace = runTinyTrace([t0, t1], { gemv: true });
   } catch (err) {
     const el = $("error");
     el.hidden = false;
-    el.textContent = `${err.message}. Serve this folder over HTTP, e.g. python3 -m http.server --directory viz`;
+    el.textContent = err.message;
     return;
   }
+  $("error").hidden = true;
+  fillTokenSelects(t0, t1);
   index = startIndex();
+  render();
+}
+
+function main() {
+  fillTokenSelects(3, 7);
   $("reset").addEventListener("click", () => {
     stopPlay();
     go(startIndex());
   });
-  $("back").addEventListener("click", () => go(index - 1));
+  $("back").addEventListener("click", () => stepBack());
   $("step").addEventListener("click", () => go(index + 1));
+  $("into").addEventListener("click", () => stepInto());
+  $("out").addEventListener("click", () => stepOut());
   $("play").addEventListener("click", () => {
     if (playing) stopPlay();
     else startPlay();
@@ -584,16 +777,30 @@ async function main() {
     const btn = e.target.closest("button[data-op]");
     if (btn) jumpToOp(btn.dataset.op);
   });
+  $("canned").addEventListener("change", () => {
+    const [a, b] = $("canned").value.split(",").map(Number);
+    if (!Number.isInteger(a) || !Number.isInteger(b)) return;
+    fillTokenSelects(a, b);
+    rerun();
+  });
+  $("tok0").addEventListener("change", rerun);
+  $("tok1").addEventListener("change", rerun);
   window.addEventListener("keydown", (e) => {
     if (e.key === "ArrowRight" || e.key === "n") {
       e.preventDefault();
       go(index + 1);
     } else if (e.key === "ArrowLeft" || e.key === "p") {
       e.preventDefault();
-      go(index - 1);
+      stepBack();
     } else if (e.key === "Home") {
       e.preventDefault();
       go(startIndex());
+    } else if (e.key === "i") {
+      e.preventDefault();
+      stepInto();
+    } else if (e.key === "o") {
+      e.preventDefault();
+      stepOut();
     } else if (e.key === " ") {
       e.preventDefault();
       if (playing) stopPlay();
@@ -601,7 +808,7 @@ async function main() {
     }
   });
   window.addEventListener("resize", render);
-  render();
+  rerun();
 }
 
 main();

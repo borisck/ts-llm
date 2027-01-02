@@ -15,7 +15,7 @@ import {
   type ForwardOptions,
   type Qwen3Model,
 } from "./model/qwen3.ts";
-import { loadQwen3Weights, type WeightLoadProgress } from "./model/weights.ts";
+import { loadQwen3Weights, type WeightLoadProgress } from "./model/load-weights.ts";
 import { loadTokenizer, type Tokenizer } from "./tokenizer/bpe.ts";
 
 export { wasmBackend } from "./backend/wasm.ts";

@@ -12,10 +12,12 @@
     "serve": "node --max-old-space-size=8192 src/cli.ts --serve",
     "typecheck": "tsc --noEmit",
     "test": "node --test 'tests/**/*.test.ts'",
-    "viz:record": "node src/viz/record.ts"
+    "viz:record": "node src/viz/record.ts",
+    "viz:build": "node scripts/viz-build.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.0"
   }
 }
