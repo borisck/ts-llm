@@ -3,7 +3,8 @@ import { test } from "node:test";
 
 import { parseGgufBytes } from "../src/gguf/reader.ts";
 import { stopTokenIds, Utf8TokenDecoder } from "../src/generate.ts";
-import { loadTokenizer, TokenType } from "../src/tokenizer/bpe.ts";
+import { TokenType } from "../src/tokenizer/bpe.ts";
+import { loadTokenizer } from "../src/tokenizer/load.ts";
 import { encodeGguf } from "./helpers/gguf-encode.ts";
 
 function toyTokenizer(overrides: Parameters<typeof encodeGguf>[0]["kv"] = {}) {

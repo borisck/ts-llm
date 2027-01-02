@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { applyChatTemplate, splitThink, type ChatMessage } from "../src/chat.ts";
 import { openGguf } from "../src/gguf/reader.ts";
-import { loadTokenizer } from "../src/tokenizer/bpe.ts";
+import { loadTokenizer } from "../src/tokenizer/load.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const defaultModel = path.join(here, "..", "models", "Qwen3-0.6B-Q8_0.gguf");

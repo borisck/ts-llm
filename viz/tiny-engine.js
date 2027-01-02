@@ -36,6 +36,32 @@ function f16ToF32(bits) {
   F32.setUint32(0, f32bits, true);
   return F32.getFloat32(0, true);
 }
+function f32ToF16(value) {
+  F32.setFloat32(0, value, true);
+  const bits = F32.getUint32(0, true);
+  const sign = bits >>> 16 & 32768;
+  const exp = bits >>> 23 & 255;
+  const frac = bits & 8388607;
+  if (exp === 255) {
+    if (frac === 0) return sign | 31744;
+    return sign | 32256 | frac >>> 13;
+  }
+  const e = exp - 127 + 15;
+  if (e >= 31) return sign | 31744;
+  if (e <= 0) {
+    if (e < -10 || exp === 0) return sign;
+    const mantissa = (frac | 8388608) >>> 1 - e;
+    let half2 = mantissa >>> 13;
+    if (mantissa & 4096) half2 += 1;
+    return sign | half2;
+  }
+  let half = e << 10 | frac >>> 13;
+  const roundBits = frac & 8191;
+  if (roundBits > 4096 || roundBits === 4096 && (half & 1) !== 0) {
+    half += 1;
+  }
+  return sign | half;
+}
 
 // src/quant/q8_0.ts
 var QK8_0 = 32;
@@ -65,6 +91,38 @@ function dequantRowQ8_0(src, n, out) {
     const base = i * QK8_0;
     for (let j = 0; j < QK8_0; j++) {
       out[base + j] = view2.getInt8(off + 2 + j) * d;
+    }
+  }
+}
+function roundf(x) {
+  return Math.sign(x) * Math.round(Math.abs(x));
+}
+function quantizeRowQ8_0(x, n, out) {
+  if (n % QK8_0 !== 0) {
+    throw new Error(`Q8_0 length ${n} is not a multiple of ${QK8_0}`);
+  }
+  if (x.length < n) {
+    throw new Error(`x length ${x.length} < ${n}`);
+  }
+  const nb = n / QK8_0;
+  const need = nb * BLOCK_Q8_0_BYTES;
+  if (out.byteLength < need) {
+    throw new Error(`Q8_0 out is ${out.byteLength} bytes, need ${need} for ${n} weights`);
+  }
+  const view2 = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  for (let i = 0; i < nb; i++) {
+    const base = i * QK8_0;
+    let amax = 0;
+    for (let j = 0; j < QK8_0; j++) {
+      const v = Math.abs(x[base + j] ?? 0);
+      if (v > amax) amax = v;
+    }
+    const d = amax / 127;
+    const id = d === 0 ? 0 : 1 / d;
+    const off = i * BLOCK_Q8_0_BYTES;
+    view2.setUint16(off, f32ToF16(d), true);
+    for (let j = 0; j < QK8_0; j++) {
+      view2.setInt8(off + 2 + j, roundf((x[base + j] ?? 0) * id));
     }
   }
 }
@@ -368,6 +426,19 @@ function createQwen3Model(config, weights, backend = naiveBackend) {
 }
 
 // src/sample.ts
+function mulberry32(seed) {
+  if (!Number.isInteger(seed)) {
+    throw new Error(`seed ${seed} must be an integer`);
+  }
+  let a = seed >>> 0;
+  return () => {
+    a = a + 1831565813 >>> 0;
+    let t = a;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
 function argmax(x) {
   if (x.length === 0) {
     throw new Error("argmax of empty vector");
@@ -382,6 +453,86 @@ function argmax(x) {
     }
   }
   return best;
+}
+function topK(x, k) {
+  if (!Number.isInteger(k) || k < 0) {
+    throw new Error(`k ${k} must be a non-negative integer`);
+  }
+  const n = Math.min(k, x.length);
+  if (n === 0) return [];
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    out.push({ id: i, logit: x[i] ?? -Infinity });
+  }
+  out.sort(cmpTop);
+  for (let i = n; i < x.length; i++) {
+    const logit = x[i] ?? -Infinity;
+    const last = out[n - 1];
+    if (last === void 0) break;
+    if (logit < last.logit || logit === last.logit && i > last.id) continue;
+    out[n - 1] = { id: i, logit };
+    out.sort(cmpTop);
+  }
+  return out;
+}
+function cmpTop(a, b) {
+  return b.logit - a.logit || a.id - b.id;
+}
+function sampleCategorical(probs, rng) {
+  if (probs.length === 0) {
+    throw new Error("sampleCategorical of empty vector");
+  }
+  const u = rng();
+  if (!(u >= 0 && u < 1)) {
+    throw new Error(`rng() must be in [0, 1), got ${u}`);
+  }
+  let acc = 0;
+  for (let i = 0; i < probs.length; i++) {
+    acc += probs[i] ?? 0;
+    if (u < acc) return i;
+  }
+  for (let i = probs.length - 1; i >= 0; i--) {
+    if ((probs[i] ?? 0) > 0) return i;
+  }
+  throw new Error("sampleCategorical: no positive probability");
+}
+function requireTempK(opts) {
+  const temp = opts.temp ?? 0;
+  const k = opts.topK ?? 0;
+  if (!Number.isFinite(temp) || temp < 0) {
+    throw new Error(`temp ${temp} must be a non-negative number`);
+  }
+  if (!Number.isInteger(k) || k < 0) {
+    throw new Error(`topK ${k} must be a non-negative integer`);
+  }
+  return { temp, k };
+}
+function sample(logits, rng, opts = {}) {
+  if (logits.length === 0) {
+    throw new Error("sample of empty logits");
+  }
+  const { temp, k } = requireTempK(opts);
+  if (temp === 0) return argmax(logits);
+  if (k > 0 && k < logits.length) {
+    const rows = topK(logits, k);
+    const scaled2 = new Float32Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      scaled2[i] = (rows[i]?.logit ?? 0) / temp;
+    }
+    softmaxInPlace(scaled2);
+    const pick = sampleCategorical(scaled2, rng);
+    const row = rows[pick];
+    if (row === void 0) {
+      throw new Error("sample: top-k pick out of range");
+    }
+    return row.id;
+  }
+  const scaled = new Float32Array(logits.length);
+  for (let i = 0; i < logits.length; i++) {
+    scaled[i] = (logits[i] ?? 0) / temp;
+  }
+  softmaxInPlace(scaled);
+  return sampleCategorical(scaled, rng);
 }
 function logitsDigest(x) {
   const view2 = new DataView(x.buffer, x.byteOffset, x.byteLength);
@@ -965,15 +1116,2257 @@ function runTinyTrace(tokens, opts = {}) {
     events
   };
 }
+
+// src/chat.ts
+var IM_START = "<|im_start|>";
+var IM_END = "<|im_end|>";
+var THINK_OPEN = "<think>";
+var THINK_CLOSE = "</think>";
+function lstripNewlines(s) {
+  let i = 0;
+  while (i < s.length && s[i] === "\n") i++;
+  return s.slice(i);
+}
+function rstripNewlines(s) {
+  let i = s.length;
+  while (i > 0 && s[i - 1] === "\n") i--;
+  return s.slice(0, i);
+}
+function stripNewlines(s) {
+  return lstripNewlines(rstripNewlines(s));
+}
+function isRole(role) {
+  return role === "system" || role === "user" || role === "assistant";
+}
+function wrap(role, content) {
+  return `${IM_START}${role}
+${content}${IM_END}
+`;
+}
+function splitThink(content) {
+  const close = content.indexOf(THINK_CLOSE);
+  if (close < 0) return { reasoning: "", content };
+  const before = content.slice(0, close);
+  const after = content.slice(close + THINK_CLOSE.length);
+  const open = before.lastIndexOf(THINK_OPEN);
+  const rawReason = open >= 0 ? before.slice(open + THINK_OPEN.length) : before;
+  return {
+    reasoning: lstripNewlines(rstripNewlines(rawReason)),
+    content: lstripNewlines(after)
+  };
+}
+function lastUserIndex(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m !== void 0 && m.role === "user") return i;
+  }
+  return messages.length - 1;
+}
+function assistantTurn(message, index, lastQueryIndex, isLast) {
+  const split = message.content.includes(THINK_CLOSE) ? splitThink(message.content) : { reasoning: "", content: message.content };
+  const afterQuery = index > lastQueryIndex;
+  if (afterQuery && (isLast || split.reasoning.length > 0)) {
+    return `${IM_START}assistant
+${THINK_OPEN}
+${stripNewlines(split.reasoning)}
+${THINK_CLOSE}
+
+${lstripNewlines(split.content)}${IM_END}
+`;
+  }
+  return `${IM_START}assistant
+${split.content}${IM_END}
+`;
+}
+function applyChatTemplate(messages, opts = {}) {
+  if (messages.length === 0) {
+    throw new Error("applyChatTemplate: messages is empty");
+  }
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m === void 0) {
+      throw new Error(`applyChatTemplate: messages[${i}] is missing`);
+    }
+    if (!isRole(m.role)) {
+      throw new Error(`applyChatTemplate: unsupported role ${JSON.stringify(m.role)}`);
+    }
+    if (typeof m.content !== "string") {
+      throw new Error(`applyChatTemplate: messages[${i}].content must be a string`);
+    }
+  }
+  const addGenerationPrompt = opts.addGenerationPrompt ?? true;
+  const enableThinking = opts.enableThinking ?? true;
+  const lastQueryIndex = lastUserIndex(messages);
+  let out = "";
+  const first = messages[0];
+  if (first !== void 0 && first.role === "system") {
+    out += wrap("system", first.content);
+  }
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m === void 0) continue;
+    if (m.role === "system") {
+      if (i === 0) continue;
+      out += wrap("system", m.content);
+      continue;
+    }
+    if (m.role === "user") {
+      out += wrap("user", m.content);
+      continue;
+    }
+    out += assistantTurn(m, i, lastQueryIndex, i === messages.length - 1);
+  }
+  if (addGenerationPrompt) {
+    out += `${IM_START}assistant
+`;
+    if (!enableThinking) {
+      out += `${THINK_OPEN}
+
+${THINK_CLOSE}
+
+`;
+    }
+  }
+  return out;
+}
+
+// src/generate.ts
+var Utf8TokenDecoder = class {
+  decoder = new TextDecoder("utf-8");
+  push(bytes) {
+    return this.decoder.decode(bytes, { stream: true });
+  }
+  flush() {
+    return this.decoder.decode();
+  }
+};
+
+// src/tokenizer/pre.ts
+var QWEN2_SPLIT_PATTERN = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+var OUT_OF_RANGE = 4294967295;
+var LETTER_RE = /^\p{L}$/u;
+var NUMBER_RE = /^\p{N}$/u;
+var WHITESPACE = /* @__PURE__ */ new Set([
+  9,
+  10,
+  11,
+  12,
+  13,
+  32,
+  133,
+  160,
+  5760,
+  8192,
+  8193,
+  8194,
+  8195,
+  8196,
+  8197,
+  8198,
+  8199,
+  8200,
+  8201,
+  8202,
+  8232,
+  8233,
+  8239,
+  8287,
+  12288
+]);
+function codepoints(text) {
+  const out = [];
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp !== void 0) out.push(cp);
+  }
+  return out;
+}
+function fromCp(cp) {
+  return String.fromCodePoint(cp);
+}
+function isLetter(cp) {
+  return LETTER_RE.test(fromCp(cp));
+}
+function isNumber(cp) {
+  return NUMBER_RE.test(fromCp(cp));
+}
+function isWhitespace(cp) {
+  return WHITESPACE.has(cp);
+}
+function foldContraction(cp) {
+  if (cp === 383) return 115;
+  const lower = fromCp(cp).toLowerCase();
+  if ([...lower].length !== 1) return cp;
+  return lower.codePointAt(0) ?? cp;
+}
+var GPT2_BYTE_TO_CP = (() => {
+  const map = new Array(256);
+  for (let ch = 33; ch <= 126; ch++) map[ch] = ch;
+  for (let ch = 161; ch <= 172; ch++) map[ch] = ch;
+  for (let ch = 174; ch <= 255; ch++) map[ch] = ch;
+  let n = 0;
+  const out = new Array(256);
+  for (let ch = 0; ch < 256; ch++) {
+    const existing = map[ch];
+    if (existing === void 0) {
+      out[ch] = 256 + n;
+      n++;
+    } else {
+      out[ch] = existing;
+    }
+  }
+  return out;
+})();
+var GPT2_CP_TO_BYTE = /* @__PURE__ */ new Map();
+for (let b = 0; b < 256; b++) {
+  const cp = GPT2_BYTE_TO_CP[b];
+  if (cp !== void 0) GPT2_CP_TO_BYTE.set(cp, b);
+}
+var utf8 = new TextEncoder();
+var utf8Dec = new TextDecoder("utf-8");
+function gpt2ByteEncode(word) {
+  const bytes = utf8.encode(word);
+  let out = "";
+  for (const b of bytes) {
+    const cp = GPT2_BYTE_TO_CP[b];
+    if (cp === void 0) {
+      throw new Error(`GPT-2 byte map missing entry for ${b}`);
+    }
+    out += fromCp(cp);
+  }
+  return out;
+}
+function gpt2EncodedToBytes(encoded) {
+  const cps = codepoints(encoded);
+  const out = new Uint8Array(cps.length);
+  for (let i = 0; i < cps.length; i++) {
+    const cp = cps[i];
+    if (cp === void 0) continue;
+    const b = GPT2_CP_TO_BYTE.get(cp);
+    if (b === void 0) {
+      throw new Error(`not a GPT-2 byte symbol: U+${cp.toString(16)}`);
+    }
+    out[i] = b;
+  }
+  return out;
+}
+var EMPTY_FLAGS = { letter: false, number: false, whitespace: false, defined: false };
+function flagsOf(cpts, pos, start, end) {
+  if (pos < start || pos >= end) return EMPTY_FLAGS;
+  const cp = cpts[pos];
+  if (cp === void 0) return EMPTY_FLAGS;
+  return {
+    letter: isLetter(cp),
+    number: isNumber(cp),
+    whitespace: isWhitespace(cp),
+    defined: true
+  };
+}
+function getCpt(cpts, pos, start, end) {
+  if (pos < start || pos >= end) return OUT_OF_RANGE;
+  return cpts[pos] ?? OUT_OF_RANGE;
+}
+function splitQwen2(text) {
+  const cpts = codepoints(text);
+  if (cpts.length === 0) return [];
+  const lens = splitQwen2Offsets(cpts, 0, cpts.length);
+  const parts = [];
+  let i = 0;
+  for (const n of lens) {
+    let piece = "";
+    for (let j = i; j < i + n; j++) {
+      const cp = cpts[j];
+      if (cp !== void 0) piece += fromCp(cp);
+    }
+    parts.push(piece);
+    i += n;
+  }
+  return parts;
+}
+function splitQwen2Offsets(cpts, start, end) {
+  const offsets = [];
+  let prev = start;
+  const addToken = (at) => {
+    const len = at - prev;
+    if (len > 0) offsets.push(len);
+    prev = at;
+    return len;
+  };
+  let pos = start;
+  while (pos < end) {
+    const cpt = getCpt(cpts, pos, start, end);
+    const flags = flagsOf(cpts, pos, start, end);
+    if (cpt === 39 && pos + 1 < end) {
+      const next = foldContraction(getCpt(cpts, pos + 1, start, end));
+      if (next === 115 || next === 116 || next === 109 || next === 100) {
+        pos += addToken(pos + 2);
+        continue;
+      }
+      if (pos + 2 < end) {
+        const next2 = foldContraction(getCpt(cpts, pos + 2, start, end));
+        if (next === 114 && next2 === 101 || next === 118 && next2 === 101 || next === 108 && next2 === 108) {
+          pos += addToken(pos + 3);
+          continue;
+        }
+      }
+    }
+    if (!(cpt === 13 || cpt === 10 || flags.number)) {
+      if (flags.letter || flagsOf(cpts, pos + 1, start, end).letter) {
+        pos++;
+        while (flagsOf(cpts, pos, start, end).letter) pos++;
+        addToken(pos);
+        continue;
+      }
+    }
+    if (flags.number) {
+      pos++;
+      addToken(pos);
+      continue;
+    }
+    let flags2 = cpt === 32 ? flagsOf(cpts, pos + 1, start, end) : flags;
+    if (!(flags2.whitespace || flags2.letter || flags2.number) && flags.defined) {
+      pos += cpt === 32 ? 1 : 0;
+      while (!(flags2.whitespace || flags2.letter || flags2.number) && flags2.defined) {
+        pos++;
+        flags2 = flagsOf(cpts, pos, start, end);
+      }
+      let cpt2 = getCpt(cpts, pos, start, end);
+      while (cpt2 === 13 || cpt2 === 10) {
+        pos++;
+        cpt2 = getCpt(cpts, pos, start, end);
+      }
+      addToken(pos);
+      continue;
+    }
+    let numWs = 0;
+    let lastEndRn = 0;
+    while (flagsOf(cpts, pos + numWs, start, end).whitespace) {
+      const c2 = getCpt(cpts, pos + numWs, start, end);
+      if (c2 === 13 || c2 === 10) lastEndRn = pos + numWs + 1;
+      numWs++;
+    }
+    if (lastEndRn > 0) {
+      pos = lastEndRn;
+      addToken(pos);
+      continue;
+    }
+    if (numWs > 1 && getCpt(cpts, pos + numWs, start, end) !== OUT_OF_RANGE) {
+      pos += numWs - 1;
+      addToken(pos);
+      continue;
+    }
+    if (numWs > 0) {
+      pos += numWs;
+      addToken(pos);
+      continue;
+    }
+    addToken(pos + 1);
+    pos++;
+  }
+  return offsets;
+}
+
+// src/tokenizer/bpe.ts
+var TokenType = {
+  Undefined: 0,
+  Normal: 1,
+  Unknown: 2,
+  Control: 3,
+  UserDefined: 4,
+  Unused: 5,
+  Byte: 6
+};
+function better(a, b) {
+  return a.rank < b.rank || a.rank === b.rank && a.left < b.left;
+}
+function popBest(queue) {
+  if (queue.length === 0) return void 0;
+  let best = 0;
+  for (let i = 1; i < queue.length; i++) {
+    const cand = queue[i];
+    const cur = queue[best];
+    if (cand === void 0 || cur === void 0) continue;
+    if (better(cand, cur)) best = i;
+  }
+  const item = queue[best];
+  const last = queue.pop();
+  if (item === void 0) return void 0;
+  if (best < queue.length && last !== void 0) {
+    queue[best] = last;
+  }
+  return item;
+}
+function liveSymbols(symbols) {
+  const out = [];
+  for (const sym of symbols) {
+    if (sym.piece.length > 0) out.push(sym.piece);
+  }
+  return out;
+}
+function liveIndex(symbols, abs) {
+  let n = 0;
+  for (let i = 0; i < abs; i++) {
+    if ((symbols[i]?.piece.length ?? 0) > 0) n++;
+  }
+  return n;
+}
+function idsFromSymbols(symbols, tokenToId) {
+  const ids = [];
+  const emit = (piece) => {
+    const id = tokenToId.get(piece);
+    if (id !== void 0) {
+      ids.push(id);
+      return;
+    }
+    if (piece.length > 1) {
+      for (const ch of piece) emit(ch);
+      return;
+    }
+    throw new Error(`BPE piece not in vocab: ${JSON.stringify(piece)}`);
+  };
+  for (const sym of symbols) {
+    if (sym.piece.length > 0) emit(sym.piece);
+  }
+  return ids;
+}
+function mergeOnce(encoded, ranks, tokenToId, frames) {
+  const chars = [...encoded];
+  if (chars.length === 0) return [];
+  const symbols = [];
+  for (let i = 0; i < chars.length; i++) {
+    const piece = chars[i];
+    if (piece === void 0) continue;
+    symbols.push({
+      prev: i - 1,
+      next: i + 1 < chars.length ? i + 1 : -1,
+      piece
+    });
+  }
+  const rankOf = (left, right) => ranks.get(`${left}\0${right}`);
+  const queue = [];
+  const addBigram = (left, right) => {
+    if (left < 0 || right < 0) return;
+    const l = symbols[left];
+    const r = symbols[right];
+    if (l === void 0 || r === void 0 || l.piece.length === 0 || r.piece.length === 0) return;
+    const rank = rankOf(l.piece, r.piece);
+    if (rank === void 0) return;
+    queue.push({ rank, left, right, size: l.piece.length + r.piece.length });
+  };
+  for (let i = 1; i < symbols.length; i++) addBigram(i - 1, i);
+  while (queue.length > 0) {
+    const bigram = popBest(queue);
+    if (bigram === void 0) break;
+    const leftSym = symbols[bigram.left];
+    const rightSym = symbols[bigram.right];
+    if (leftSym === void 0 || rightSym === void 0) continue;
+    if (leftSym.piece.length === 0 || rightSym.piece.length === 0 || leftSym.piece.length + rightSym.piece.length !== bigram.size) {
+      continue;
+    }
+    if (frames) {
+      frames.push({
+        symbols: liveSymbols(symbols),
+        pick: {
+          left: liveIndex(symbols, bigram.left),
+          right: liveIndex(symbols, bigram.right),
+          rank: bigram.rank,
+          merged: leftSym.piece + rightSym.piece
+        }
+      });
+    }
+    leftSym.piece += rightSym.piece;
+    rightSym.piece = "";
+    leftSym.next = rightSym.next;
+    if (rightSym.next >= 0) {
+      const next = symbols[rightSym.next];
+      if (next !== void 0) next.prev = bigram.left;
+    }
+    addBigram(leftSym.prev, bigram.left);
+    addBigram(bigram.left, leftSym.next);
+  }
+  if (frames) frames.push({ symbols: liveSymbols(symbols) });
+  return idsFromSymbols(symbols, tokenToId);
+}
+function bpeMerge(encoded, ranks, tokenToId) {
+  return mergeOnce(encoded, ranks, tokenToId, void 0);
+}
+function bpeMergeFrames(encoded, ranks, tokenToId) {
+  const frames = [];
+  const ids = mergeOnce(encoded, ranks, tokenToId, frames);
+  return { ids, frames };
+}
+function ranksFromMerges(merges) {
+  const ranks = /* @__PURE__ */ new Map();
+  for (const m of merges) {
+    ranks.set(`${m.left}\0${m.right}`, m.rank);
+  }
+  return ranks;
+}
+function partitionSpecials(text, specials, parseSpecial) {
+  let frags = [{ kind: "text", text }];
+  for (const special of specials) {
+    if (!parseSpecial && (special.type === TokenType.Control || special.type === TokenType.Unknown)) {
+      continue;
+    }
+    const next = [];
+    for (const frag of frags) {
+      if (frag.kind !== "text") {
+        next.push(frag);
+        continue;
+      }
+      let remaining = frag.text;
+      while (remaining.length > 0) {
+        const idx = remaining.indexOf(special.text);
+        if (idx < 0) {
+          next.push({ kind: "text", text: remaining });
+          break;
+        }
+        if (idx > 0) next.push({ kind: "text", text: remaining.slice(0, idx) });
+        next.push({ kind: "token", id: special.id });
+        remaining = remaining.slice(idx + special.text.length);
+      }
+    }
+    frags = next;
+  }
+  return frags;
+}
+function pieceBytes(token, type, special) {
+  if (type === TokenType.Control || type === TokenType.Unknown) {
+    if (!special) return new Uint8Array(0);
+    return new TextEncoder().encode(token);
+  }
+  if (type === TokenType.UserDefined) {
+    return new TextEncoder().encode(token);
+  }
+  if (type === TokenType.Normal || type === TokenType.Byte) {
+    return gpt2EncodedToBytes(token);
+  }
+  return new Uint8Array(0);
+}
+function requireModelPre(model, pre) {
+  if (model !== "gpt2") {
+    throw new Error(`unsupported tokenizer.ggml.model ${JSON.stringify(model)} (want "gpt2")`);
+  }
+  if (pre !== "qwen2") {
+    throw new Error(`unsupported tokenizer.ggml.pre ${JSON.stringify(pre)} (want "qwen2")`);
+  }
+}
+function createTokenizer(spec) {
+  requireModelPre(spec.model, spec.pre);
+  let maxId = -1;
+  const tokenToId = /* @__PURE__ */ new Map();
+  for (const p of spec.pieces) {
+    if (!Number.isInteger(p.id) || p.id < 0) {
+      throw new Error(`token id ${p.id} must be a non-negative integer`);
+    }
+    if (p.id > maxId) maxId = p.id;
+    tokenToId.set(p.text, p.id);
+  }
+  const tokens = new Array(maxId + 1);
+  const tokenTypes = new Array(maxId + 1);
+  for (const p of spec.pieces) {
+    tokens[p.id] = p.text;
+    tokenTypes[p.id] = p.type;
+  }
+  const ranks = ranksFromMerges(spec.merges);
+  const specials = [];
+  for (const p of spec.pieces) {
+    if (p.type === TokenType.Control || p.type === TokenType.UserDefined || p.type === TokenType.Unknown) {
+      specials.push({ id: p.id, text: p.text, type: p.type });
+    }
+  }
+  specials.sort((a, b) => b.text.length - a.text.length || a.id - b.id);
+  const addBos = spec.addBos;
+  const addEos = spec.addEos;
+  const bosTokenId = spec.bosTokenId;
+  const eosTokenId = spec.eosTokenId;
+  const eotTokenId = spec.eotTokenId ?? tokenToId.get("<|im_end|>") ?? tokenToId.get("<|eot_id|>") ?? eosTokenId;
+  const tokenBytes = (id, opts = {}) => {
+    const special = opts.special !== false;
+    const token = tokens[id];
+    const type = tokenTypes[id];
+    if (token === void 0 || type === void 0) {
+      throw new Error(`token id ${id} is out of range (vocab ${tokens.length})`);
+    }
+    return pieceBytes(token, type, special);
+  };
+  const encode = (text, opts = {}) => {
+    const addSpecial = opts.addSpecial !== false;
+    const parseSpecial = opts.parseSpecial !== false;
+    const out = [];
+    if (addSpecial && addBos) {
+      if (bosTokenId === void 0) throw new Error("add_bos is set but bos_token_id is missing");
+      out.push(bosTokenId);
+    }
+    if (text.length > 0) {
+      for (const frag of partitionSpecials(text, specials, parseSpecial)) {
+        if (frag.kind === "token") {
+          out.push(frag.id);
+          continue;
+        }
+        for (const word of splitQwen2(frag.text)) {
+          out.push(...bpeMerge(gpt2ByteEncode(word), ranks, tokenToId));
+        }
+      }
+    }
+    if (addSpecial && addEos) {
+      if (eosTokenId === void 0) throw new Error("add_eos is set but eos_token_id is missing");
+      out.push(eosTokenId);
+    }
+    return out;
+  };
+  const decode = (ids, opts = {}) => {
+    const chunks = [];
+    let n = 0;
+    for (const id of ids) {
+      const bytes = tokenBytes(id, opts);
+      chunks.push(bytes);
+      n += bytes.length;
+    }
+    const buf = new Uint8Array(n);
+    let off = 0;
+    for (const c of chunks) {
+      buf.set(c, off);
+      off += c.length;
+    }
+    return new TextDecoder("utf-8").decode(buf);
+  };
+  return {
+    model: spec.model,
+    pre: spec.pre,
+    tokens,
+    tokenTypes,
+    bosTokenId,
+    eosTokenId,
+    eotTokenId,
+    addBos,
+    addEos,
+    encode,
+    decode,
+    tokenBytes
+  };
+}
+function specialsFromSpec(spec) {
+  const specials = [];
+  for (const p of spec.pieces) {
+    if (p.type === TokenType.Control || p.type === TokenType.UserDefined || p.type === TokenType.Unknown) {
+      specials.push({ id: p.id, text: p.text, type: p.type });
+    }
+  }
+  specials.sort((a, b) => b.text.length - a.text.length || a.id - b.id);
+  return specials;
+}
+function tokenToIdFromSpec(spec) {
+  const tokenToId = /* @__PURE__ */ new Map();
+  for (const p of spec.pieces) tokenToId.set(p.text, p.id);
+  return tokenToId;
+}
+
+// src/viz/tokenizer-vocab.ts
+var TOKENIZE_FIXTURES = [
+  {
+    "text": "",
+    "ids": []
+  },
+  {
+    "text": "Hello",
+    "ids": [
+      9707
+    ]
+  },
+  {
+    "text": " Hello",
+    "ids": [
+      21927
+    ]
+  },
+  {
+    "text": "\u4F60\u597D\u4E16\u754C",
+    "ids": [
+      108386,
+      99489
+    ]
+  },
+  {
+    "text": "Hello \u{1F44B}",
+    "ids": [
+      9707,
+      61804,
+      233
+    ]
+  },
+  {
+    "text": "<|im_start|>user",
+    "ids": [
+      151644,
+      872
+    ]
+  },
+  {
+    "text": "Hello\nWorld\n",
+    "ids": [
+      9707,
+      198,
+      10134,
+      198
+    ]
+  },
+  {
+    "text": "It's a test.",
+    "ids": [
+      2132,
+      594,
+      264,
+      1273,
+      13
+    ]
+  },
+  {
+    "text": "<|im_start|>user\n\u4F60\u597D\n<|im_end|>",
+    "ids": [
+      151644,
+      872,
+      198,
+      108386,
+      198,
+      151645
+    ]
+  },
+  {
+    "text": "  spaces  ",
+    "ids": [
+      220,
+      12621,
+      256
+    ]
+  },
+  {
+    "text": "\u{1F600}\u{1F389}",
+    "ids": [
+      141334,
+      144841
+    ]
+  },
+  {
+    "text": "The capital of France is",
+    "ids": [
+      785,
+      6722,
+      315,
+      9625,
+      374
+    ]
+  },
+  {
+    "text": "Hello, my name is",
+    "ids": [
+      9707,
+      11,
+      847,
+      829,
+      374
+    ]
+  },
+  {
+    "text": "<think>abc</think>",
+    "ids": [
+      151667,
+      13683,
+      151668
+    ]
+  }
+];
+var TOKENIZER_VOCAB = {
+  "model": "gpt2",
+  "pre": "qwen2",
+  "pieces": [
+    {
+      "id": 6,
+      "text": "'",
+      "type": 1
+    },
+    {
+      "id": 11,
+      "text": ",",
+      "type": 1
+    },
+    {
+      "id": 13,
+      "text": ".",
+      "type": 1
+    },
+    {
+      "id": 18,
+      "text": "3",
+      "type": 1
+    },
+    {
+      "id": 37,
+      "text": "F",
+      "type": 1
+    },
+    {
+      "id": 39,
+      "text": "H",
+      "type": 1
+    },
+    {
+      "id": 40,
+      "text": "I",
+      "type": 1
+    },
+    {
+      "id": 51,
+      "text": "T",
+      "type": 1
+    },
+    {
+      "id": 54,
+      "text": "W",
+      "type": 1
+    },
+    {
+      "id": 64,
+      "text": "a",
+      "type": 1
+    },
+    {
+      "id": 65,
+      "text": "b",
+      "type": 1
+    },
+    {
+      "id": 66,
+      "text": "c",
+      "type": 1
+    },
+    {
+      "id": 67,
+      "text": "d",
+      "type": 1
+    },
+    {
+      "id": 68,
+      "text": "e",
+      "type": 1
+    },
+    {
+      "id": 69,
+      "text": "f",
+      "type": 1
+    },
+    {
+      "id": 71,
+      "text": "h",
+      "type": 1
+    },
+    {
+      "id": 72,
+      "text": "i",
+      "type": 1
+    },
+    {
+      "id": 75,
+      "text": "l",
+      "type": 1
+    },
+    {
+      "id": 76,
+      "text": "m",
+      "type": 1
+    },
+    {
+      "id": 77,
+      "text": "n",
+      "type": 1
+    },
+    {
+      "id": 78,
+      "text": "o",
+      "type": 1
+    },
+    {
+      "id": 79,
+      "text": "p",
+      "type": 1
+    },
+    {
+      "id": 81,
+      "text": "r",
+      "type": 1
+    },
+    {
+      "id": 82,
+      "text": "s",
+      "type": 1
+    },
+    {
+      "id": 83,
+      "text": "t",
+      "type": 1
+    },
+    {
+      "id": 84,
+      "text": "u",
+      "type": 1
+    },
+    {
+      "id": 88,
+      "text": "y",
+      "type": 1
+    },
+    {
+      "id": 98,
+      "text": "\xA5",
+      "type": 1
+    },
+    {
+      "id": 116,
+      "text": "\xB8",
+      "type": 1
+    },
+    {
+      "id": 121,
+      "text": "\xBD",
+      "type": 1
+    },
+    {
+      "id": 160,
+      "text": "\xE4",
+      "type": 1
+    },
+    {
+      "id": 161,
+      "text": "\xE5",
+      "type": 1
+    },
+    {
+      "id": 163,
+      "text": "\xE7",
+      "type": 1
+    },
+    {
+      "id": 172,
+      "text": "\xF0",
+      "type": 1
+    },
+    {
+      "id": 198,
+      "text": "\u010A",
+      "type": 1
+    },
+    {
+      "id": 220,
+      "text": "\u0120",
+      "type": 1
+    },
+    {
+      "id": 222,
+      "text": "\u0122",
+      "type": 1
+    },
+    {
+      "id": 231,
+      "text": "\u012B",
+      "type": 1
+    },
+    {
+      "id": 233,
+      "text": "\u012D",
+      "type": 1
+    },
+    {
+      "id": 234,
+      "text": "\u012E",
+      "type": 1
+    },
+    {
+      "id": 236,
+      "text": "\u0130",
+      "type": 1
+    },
+    {
+      "id": 239,
+      "text": "\u0133",
+      "type": 1
+    },
+    {
+      "id": 243,
+      "text": "\u0137",
+      "type": 1
+    },
+    {
+      "id": 244,
+      "text": "\u0138",
+      "type": 1
+    },
+    {
+      "id": 246,
+      "text": "\u013A",
+      "type": 1
+    },
+    {
+      "id": 253,
+      "text": "\u0141",
+      "type": 1
+    },
+    {
+      "id": 254,
+      "text": "\u0142",
+      "type": 1
+    },
+    {
+      "id": 256,
+      "text": "\u0120\u0120",
+      "type": 1
+    },
+    {
+      "id": 259,
+      "text": "\u0120t",
+      "type": 1
+    },
+    {
+      "id": 261,
+      "text": "er",
+      "type": 1
+    },
+    {
+      "id": 264,
+      "text": "\u0120a",
+      "type": 1
+    },
+    {
+      "id": 267,
+      "text": "st",
+      "type": 1
+    },
+    {
+      "id": 269,
+      "text": "or",
+      "type": 1
+    },
+    {
+      "id": 271,
+      "text": "\u010A\u010A",
+      "type": 1
+    },
+    {
+      "id": 272,
+      "text": "\u0120c",
+      "type": 1
+    },
+    {
+      "id": 274,
+      "text": "\u0120s",
+      "type": 1
+    },
+    {
+      "id": 275,
+      "text": "it",
+      "type": 1
+    },
+    {
+      "id": 276,
+      "text": "an",
+      "type": 1
+    },
+    {
+      "id": 278,
+      "text": "al",
+      "type": 1
+    },
+    {
+      "id": 285,
+      "text": "is",
+      "type": 1
+    },
+    {
+      "id": 288,
+      "text": "es",
+      "type": 1
+    },
+    {
+      "id": 296,
+      "text": "\u0120m",
+      "type": 1
+    },
+    {
+      "id": 297,
+      "text": "\u0120o",
+      "type": 1
+    },
+    {
+      "id": 300,
+      "text": "as",
+      "type": 1
+    },
+    {
+      "id": 301,
+      "text": "el",
+      "type": 1
+    },
+    {
+      "id": 308,
+      "text": "\u0120n",
+      "type": 1
+    },
+    {
+      "id": 309,
+      "text": "am",
+      "type": 1
+    },
+    {
+      "id": 315,
+      "text": "\u0120of",
+      "type": 1
+    },
+    {
+      "id": 346,
+      "text": "ce",
+      "type": 1
+    },
+    {
+      "id": 355,
+      "text": "us",
+      "type": 1
+    },
+    {
+      "id": 370,
+      "text": "ab",
+      "type": 1
+    },
+    {
+      "id": 373,
+      "text": "ame",
+      "type": 1
+    },
+    {
+      "id": 374,
+      "text": "\u0120is",
+      "type": 1
+    },
+    {
+      "id": 380,
+      "text": "ist",
+      "type": 1
+    },
+    {
+      "id": 383,
+      "text": "he",
+      "type": 1
+    },
+    {
+      "id": 385,
+      "text": "lo",
+      "type": 1
+    },
+    {
+      "id": 391,
+      "text": "ap",
+      "type": 1
+    },
+    {
+      "id": 395,
+      "text": "ass",
+      "type": 1
+    },
+    {
+      "id": 434,
+      "text": "\u0120F",
+      "type": 1
+    },
+    {
+      "id": 472,
+      "text": "\u0120H",
+      "type": 1
+    },
+    {
+      "id": 477,
+      "text": "est",
+      "type": 1
+    },
+    {
+      "id": 507,
+      "text": "ld",
+      "type": 1
+    },
+    {
+      "id": 517,
+      "text": "ant",
+      "type": 1
+    },
+    {
+      "id": 580,
+      "text": "ac",
+      "type": 1
+    },
+    {
+      "id": 594,
+      "text": "'s",
+      "type": 1
+    },
+    {
+      "id": 681,
+      "text": "ance",
+      "type": 1
+    },
+    {
+      "id": 785,
+      "text": "The",
+      "type": 1
+    },
+    {
+      "id": 829,
+      "text": "\u0120name",
+      "type": 1
+    },
+    {
+      "id": 847,
+      "text": "\u0120my",
+      "type": 1
+    },
+    {
+      "id": 872,
+      "text": "user",
+      "type": 1
+    },
+    {
+      "id": 978,
+      "text": "\u0120sp",
+      "type": 1
+    },
+    {
+      "id": 1273,
+      "text": "\u0120test",
+      "type": 1
+    },
+    {
+      "id": 1385,
+      "text": "orld",
+      "type": 1
+    },
+    {
+      "id": 2062,
+      "text": "\u0120cap",
+      "type": 1
+    },
+    {
+      "id": 2132,
+      "text": "It",
+      "type": 1
+    },
+    {
+      "id": 2174,
+      "text": "ital",
+      "type": 1
+    },
+    {
+      "id": 2434,
+      "text": "aces",
+      "type": 1
+    },
+    {
+      "id": 2869,
+      "text": "\u0120Fr",
+      "type": 1
+    },
+    {
+      "id": 3490,
+      "text": "\xE4\xB8",
+      "type": 1
+    },
+    {
+      "id": 4791,
+      "text": "ello",
+      "type": 1
+    },
+    {
+      "id": 6722,
+      "text": "\u0120capital",
+      "type": 1
+    },
+    {
+      "id": 8519,
+      "text": "\xE4\xBD",
+      "type": 1
+    },
+    {
+      "id": 9284,
+      "text": "\xF0\u0141",
+      "type": 1
+    },
+    {
+      "id": 9625,
+      "text": "\u0120France",
+      "type": 1
+    },
+    {
+      "id": 9707,
+      "text": "Hello",
+      "type": 1
+    },
+    {
+      "id": 10134,
+      "text": "World",
+      "type": 1
+    },
+    {
+      "id": 11162,
+      "text": "\u0120\xF0\u0141",
+      "type": 1
+    },
+    {
+      "id": 11202,
+      "text": "istant",
+      "type": 1
+    },
+    {
+      "id": 12621,
+      "text": "\u0120spaces",
+      "type": 1
+    },
+    {
+      "id": 13683,
+      "text": "abc",
+      "type": 1
+    },
+    {
+      "id": 21927,
+      "text": "\u0120Hello",
+      "type": 1
+    },
+    {
+      "id": 27095,
+      "text": "\xE5\xA5",
+      "type": 1
+    },
+    {
+      "id": 39098,
+      "text": "\xE7\u0137",
+      "type": 1
+    },
+    {
+      "id": 52801,
+      "text": "\xE5\xA5\xBD",
+      "type": 1
+    },
+    {
+      "id": 56568,
+      "text": "\xE4\xBD\u0142",
+      "type": 1
+    },
+    {
+      "id": 61804,
+      "text": "\u0120\xF0\u0141\u0133",
+      "type": 1
+    },
+    {
+      "id": 75360,
+      "text": "\xF0\u0141\u013A",
+      "type": 1
+    },
+    {
+      "id": 77091,
+      "text": "assistant",
+      "type": 1
+    },
+    {
+      "id": 97120,
+      "text": "\xE7\u0137\u012E",
+      "type": 1
+    },
+    {
+      "id": 99244,
+      "text": "\xE4\xB8\u0138",
+      "type": 1
+    },
+    {
+      "id": 99489,
+      "text": "\xE4\xB8\u0138\xE7\u0137\u012E",
+      "type": 1
+    },
+    {
+      "id": 108386,
+      "text": "\xE4\xBD\u0142\xE5\xA5\xBD",
+      "type": 1
+    },
+    {
+      "id": 123816,
+      "text": "\xF0\u0141\u0130",
+      "type": 1
+    },
+    {
+      "id": 141334,
+      "text": "\xF0\u0141\u013A\u0122",
+      "type": 1
+    },
+    {
+      "id": 144841,
+      "text": "\xF0\u0141\u0130\u012B",
+      "type": 1
+    },
+    {
+      "id": 151643,
+      "text": "<|endoftext|>",
+      "type": 3
+    },
+    {
+      "id": 151644,
+      "text": "<|im_start|>",
+      "type": 3
+    },
+    {
+      "id": 151645,
+      "text": "<|im_end|>",
+      "type": 3
+    },
+    {
+      "id": 151667,
+      "text": "<think>",
+      "type": 4
+    },
+    {
+      "id": 151668,
+      "text": "</think>",
+      "type": 4
+    }
+  ],
+  "merges": [
+    {
+      "rank": 0,
+      "left": "\u0120",
+      "right": "\u0120"
+    },
+    {
+      "rank": 3,
+      "left": "\u0120",
+      "right": "t"
+    },
+    {
+      "rank": 5,
+      "left": "e",
+      "right": "r"
+    },
+    {
+      "rank": 8,
+      "left": "\u0120",
+      "right": "a"
+    },
+    {
+      "rank": 11,
+      "left": "s",
+      "right": "t"
+    },
+    {
+      "rank": 13,
+      "left": "o",
+      "right": "r"
+    },
+    {
+      "rank": 15,
+      "left": "\u010A",
+      "right": "\u010A"
+    },
+    {
+      "rank": 16,
+      "left": "\u0120",
+      "right": "c"
+    },
+    {
+      "rank": 18,
+      "left": "\u0120",
+      "right": "s"
+    },
+    {
+      "rank": 19,
+      "left": "i",
+      "right": "t"
+    },
+    {
+      "rank": 20,
+      "left": "a",
+      "right": "n"
+    },
+    {
+      "rank": 22,
+      "left": "a",
+      "right": "l"
+    },
+    {
+      "rank": 29,
+      "left": "i",
+      "right": "s"
+    },
+    {
+      "rank": 32,
+      "left": "e",
+      "right": "s"
+    },
+    {
+      "rank": 40,
+      "left": "\u0120",
+      "right": "m"
+    },
+    {
+      "rank": 41,
+      "left": "\u0120",
+      "right": "o"
+    },
+    {
+      "rank": 44,
+      "left": "a",
+      "right": "s"
+    },
+    {
+      "rank": 45,
+      "left": "e",
+      "right": "l"
+    },
+    {
+      "rank": 52,
+      "left": "\u0120",
+      "right": "n"
+    },
+    {
+      "rank": 53,
+      "left": "a",
+      "right": "m"
+    },
+    {
+      "rank": 59,
+      "left": "\u0120o",
+      "right": "f"
+    },
+    {
+      "rank": 90,
+      "left": "c",
+      "right": "e"
+    },
+    {
+      "rank": 99,
+      "left": "u",
+      "right": "s"
+    },
+    {
+      "rank": 114,
+      "left": "a",
+      "right": "b"
+    },
+    {
+      "rank": 117,
+      "left": "am",
+      "right": "e"
+    },
+    {
+      "rank": 118,
+      "left": "\u0120",
+      "right": "is"
+    },
+    {
+      "rank": 124,
+      "left": "i",
+      "right": "st"
+    },
+    {
+      "rank": 127,
+      "left": "h",
+      "right": "e"
+    },
+    {
+      "rank": 129,
+      "left": "l",
+      "right": "o"
+    },
+    {
+      "rank": 135,
+      "left": "a",
+      "right": "p"
+    },
+    {
+      "rank": 139,
+      "left": "as",
+      "right": "s"
+    },
+    {
+      "rank": 178,
+      "left": "\u0120",
+      "right": "F"
+    },
+    {
+      "rank": 216,
+      "left": "\u0120",
+      "right": "H"
+    },
+    {
+      "rank": 221,
+      "left": "e",
+      "right": "st"
+    },
+    {
+      "rank": 251,
+      "left": "l",
+      "right": "d"
+    },
+    {
+      "rank": 261,
+      "left": "an",
+      "right": "t"
+    },
+    {
+      "rank": 324,
+      "left": "a",
+      "right": "c"
+    },
+    {
+      "rank": 338,
+      "left": "'",
+      "right": "s"
+    },
+    {
+      "rank": 425,
+      "left": "an",
+      "right": "ce"
+    },
+    {
+      "rank": 529,
+      "left": "T",
+      "right": "he"
+    },
+    {
+      "rank": 573,
+      "left": "\u0120n",
+      "right": "ame"
+    },
+    {
+      "rank": 591,
+      "left": "\u0120m",
+      "right": "y"
+    },
+    {
+      "rank": 616,
+      "left": "us",
+      "right": "er"
+    },
+    {
+      "rank": 722,
+      "left": "\u0120s",
+      "right": "p"
+    },
+    {
+      "rank": 1017,
+      "left": "\u0120t",
+      "right": "est"
+    },
+    {
+      "rank": 1129,
+      "left": "or",
+      "right": "ld"
+    },
+    {
+      "rank": 1806,
+      "left": "\u0120c",
+      "right": "ap"
+    },
+    {
+      "rank": 1876,
+      "left": "I",
+      "right": "t"
+    },
+    {
+      "rank": 1918,
+      "left": "it",
+      "right": "al"
+    },
+    {
+      "rank": 2178,
+      "left": "ac",
+      "right": "es"
+    },
+    {
+      "rank": 2613,
+      "left": "\u0120F",
+      "right": "r"
+    },
+    {
+      "rank": 3234,
+      "left": "\xE4",
+      "right": "\xB8"
+    },
+    {
+      "rank": 4535,
+      "left": "el",
+      "right": "lo"
+    },
+    {
+      "rank": 6466,
+      "left": "\u0120cap",
+      "right": "ital"
+    },
+    {
+      "rank": 8263,
+      "left": "\xE4",
+      "right": "\xBD"
+    },
+    {
+      "rank": 9028,
+      "left": "\xF0",
+      "right": "\u0141"
+    },
+    {
+      "rank": 9369,
+      "left": "\u0120Fr",
+      "right": "ance"
+    },
+    {
+      "rank": 9451,
+      "left": "H",
+      "right": "ello"
+    },
+    {
+      "rank": 9878,
+      "left": "W",
+      "right": "orld"
+    },
+    {
+      "rank": 10906,
+      "left": "\u0120",
+      "right": "\xF0\u0141"
+    },
+    {
+      "rank": 10946,
+      "left": "ist",
+      "right": "ant"
+    },
+    {
+      "rank": 12365,
+      "left": "\u0120sp",
+      "right": "aces"
+    },
+    {
+      "rank": 13427,
+      "left": "ab",
+      "right": "c"
+    },
+    {
+      "rank": 21671,
+      "left": "\u0120H",
+      "right": "ello"
+    },
+    {
+      "rank": 26839,
+      "left": "\xE5",
+      "right": "\xA5"
+    },
+    {
+      "rank": 38842,
+      "left": "\xE7",
+      "right": "\u0137"
+    },
+    {
+      "rank": 52545,
+      "left": "\xE5\xA5",
+      "right": "\xBD"
+    },
+    {
+      "rank": 56312,
+      "left": "\xE4\xBD",
+      "right": "\u0142"
+    },
+    {
+      "rank": 61548,
+      "left": "\u0120\xF0\u0141",
+      "right": "\u0133"
+    },
+    {
+      "rank": 75104,
+      "left": "\xF0\u0141",
+      "right": "\u013A"
+    },
+    {
+      "rank": 76835,
+      "left": "ass",
+      "right": "istant"
+    },
+    {
+      "rank": 96864,
+      "left": "\xE7\u0137",
+      "right": "\u012E"
+    },
+    {
+      "rank": 98988,
+      "left": "\xE4\xB8",
+      "right": "\u0138"
+    },
+    {
+      "rank": 99233,
+      "left": "\xE4\xB8\u0138",
+      "right": "\xE7\u0137\u012E"
+    },
+    {
+      "rank": 108130,
+      "left": "\xE4\xBD\u0142",
+      "right": "\xE5\xA5\xBD"
+    },
+    {
+      "rank": 123560,
+      "left": "\xF0\u0141",
+      "right": "\u0130"
+    },
+    {
+      "rank": 141078,
+      "left": "\xF0\u0141\u013A",
+      "right": "\u0122"
+    },
+    {
+      "rank": 144585,
+      "left": "\xF0\u0141\u0130",
+      "right": "\u012B"
+    }
+  ],
+  "addBos": false,
+  "addEos": false,
+  "bosTokenId": 151643,
+  "eosTokenId": 151645
+};
+
+// src/viz/tokenize.ts
+function fixtureIds(text) {
+  for (const c of TOKENIZE_FIXTURES) {
+    if (c.text === text) return c.ids;
+  }
+  return void 0;
+}
+function mappedBytesFromPiece(piece) {
+  const raw = new TextEncoder().encode(piece);
+  const encoded = gpt2ByteEncode(piece);
+  const mapped = [];
+  for (const b of raw) {
+    const cp = GPT2_BYTE_TO_CP[b] ?? 0;
+    mapped.push({ byte: b, cp, ch: String.fromCodePoint(cp) });
+  }
+  return { encoded, mapped };
+}
+function isDigitSplit(spans) {
+  return spans.length === 2 && /^[^\p{N}]+$/u.test(spans[0] ?? "") && /^\p{N}$/u.test(spans[1] ?? "");
+}
+function runTokenizeTrace(text, opts = {}) {
+  const spec = opts.spec ?? TOKENIZER_VOCAB;
+  const tok = createTokenizer(spec);
+  const ranks = ranksFromMerges(spec.merges);
+  const tokenToId = tokenToIdFromSpec(spec);
+  const specials = specialsFromSpec(spec);
+  let source = text;
+  const events = [];
+  const push = (e) => {
+    events.push({
+      t: events.length,
+      scope: "tokenize",
+      pos: 0,
+      token: 0,
+      tensors: {},
+      ...e
+    });
+  };
+  if (opts.chatml?.enabled === true) {
+    const chatOpts = { enableThinking: opts.chatml.enableThinking };
+    source = applyChatTemplate([{ role: "user", content: text }], chatOpts);
+    push({
+      op: "chatml",
+      note: `applyChatTemplate  add_generation_prompt  thinking ${opts.chatml.enableThinking ? "on" : "off"}`,
+      chatml: { raw: text, wrapped: source, enableThinking: opts.chatml.enableThinking }
+    });
+  }
+  const cps = codepoints(source);
+  push({
+    op: "codepoints",
+    note: `${cps.length} code point${cps.length === 1 ? "" : "s"}`,
+    codepoints: [...source].map((ch) => ({ ch, cp: ch.codePointAt(0) ?? 0 }))
+  });
+  const fragments = partitionSpecials(source, specials, true);
+  push({
+    op: "specials",
+    note: fragments.some((f) => f.kind === "token") ? "CONTROL / USER_DEFINED stay whole" : "no specials in this string",
+    fragments: fragments.map(
+      (f) => f.kind === "token" ? { kind: "token", text: spec.pieces.find((p) => p.id === f.id)?.text ?? "", id: f.id } : { kind: "text", text: f.text }
+    )
+  });
+  const allSpans = [];
+  for (const frag of fragments) {
+    if (frag.kind === "text") allSpans.push(...splitQwen2(frag.text));
+  }
+  push({
+    op: "split",
+    note: `qwen2  ${QWEN2_SPLIT_PATTERN}`,
+    spans: allSpans.map((s) => ({ text: s, digitSplit: isDigitSplit(allSpans) }))
+  });
+  const byteRows = allSpans.map((piece) => {
+    const { encoded, mapped } = mappedBytesFromPiece(piece);
+    return { piece, encoded, mapped };
+  });
+  push({
+    op: "bytes",
+    note: "GPT-2 bytes_to_unicode  space \u2192 \u0120 (U+0120)",
+    bytes: byteRows
+  });
+  for (const frag of fragments) {
+    if (frag.kind === "token") continue;
+    for (const word of splitQwen2(frag.text)) {
+      const encoded = gpt2ByteEncode(word);
+      const { frames } = bpeMergeFrames(encoded, ranks, tokenToId);
+      push({
+        op: "merge",
+        note: `BPE  ${JSON.stringify(word)}  ${frames.length} frame${frames.length === 1 ? "" : "s"}`,
+        merge: { piece: word, frames }
+      });
+    }
+  }
+  const ids = tok.encode(source);
+  push({
+    op: "ids",
+    note: `add_bos = ${tok.addBos}  (Qwen3 does not prepend BOS)`,
+    ids: ids.map((id) => ({ id, text: tok.tokens[id] ?? "" }))
+  });
+  const decoder = new Utf8TokenDecoder();
+  const decodeRows = ids.map((id) => {
+    const raw = tok.tokenBytes(id);
+    const piece = decoder.push(raw);
+    return { id, bytes: [...raw], piece };
+  });
+  const tail = decoder.flush();
+  if (tail.length > 0 && decodeRows.length > 0) {
+    const last = decodeRows[decodeRows.length - 1];
+    if (last !== void 0) last.piece += tail;
+  }
+  push({
+    op: "decode",
+    note: "tokenBytes \u2192 Utf8TokenDecoder  a piece may be empty until a code point completes",
+    decode: decodeRows
+  });
+  const expectedIds = opts.chatml?.enabled === true ? void 0 : fixtureIds(text);
+  const match = expectedIds !== void 0 && expectedIds.length === ids.length && expectedIds.every((id, i) => id === ids[i]);
+  return {
+    text: source,
+    ids,
+    addBos: tok.addBos,
+    expectedIds,
+    match: expectedIds === void 0 ? true : match,
+    events
+  };
+}
+
+// src/viz/sample-trace.ts
+function stats(name, data) {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i] ?? 0;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (data.length === 0) {
+    min = 0;
+    max = 0;
+  }
+  return { name, shape: [data.length], data: Array.from(data), min, max };
+}
+function dartFrames(probs, u) {
+  const frames = [];
+  let acc = 0;
+  let landed = false;
+  for (let i = 0; i < probs.length; i++) {
+    acc += probs[i] ?? 0;
+    const hit = !landed && u < acc;
+    if (hit) landed = true;
+    frames.push({ i, acc, landed: hit });
+    if (hit) break;
+  }
+  if (!landed && frames.length > 0) {
+    const last = frames[frames.length - 1];
+    if (last !== void 0) last.landed = true;
+  }
+  return frames;
+}
+function runSampleTrace(logits, opts = {}) {
+  const temp = opts.temp ?? 0;
+  const k = opts.topK ?? 0;
+  const seed = opts.seed ?? 0;
+  const buf = Float32Array.from(logits);
+  const greedyId = argmax(buf);
+  const rng = temp === 0 ? () => 0 : mulberry32(seed);
+  const sampledId = sample(buf, rng, { temp, topK: k });
+  const events = [];
+  const push = (e) => {
+    events.push({ t: events.length, scope: "sample", pos: 0, token: 0, ...e });
+  };
+  push({
+    op: "logits",
+    note: "scratch.logits  16-wide tiny vocab",
+    tensors: { "scratch.logits": stats("scratch.logits", buf) },
+    logits: Array.from(buf),
+    winner: greedyId
+  });
+  if (temp === 0) {
+    push({
+      op: "pick",
+      note: "temp = 0: argmax, ties keep the smallest index  RNG is not called",
+      tensors: { "scratch.logits": stats("scratch.logits", buf) },
+      logits: Array.from(buf),
+      winner: greedyId
+    });
+    return {
+      greedyId,
+      sampledId,
+      temp,
+      topK: k,
+      seed,
+      rngCalled: false,
+      events
+    };
+  }
+  const keep = new Array(buf.length).fill(true);
+  let workIds = [];
+  let workLogits = [];
+  if (k > 0 && k < buf.length) {
+    const rows = topK(buf, k);
+    const keptIds = new Set(rows.map((r) => r.id));
+    for (let i = 0; i < buf.length; i++) keep[i] = keptIds.has(i);
+    workIds = rows.map((r) => r.id);
+    workLogits = rows.map((r) => r.logit);
+    push({
+      op: "topk",
+      note: `top-k = ${k}  dropped ids greyed  top-k = 1 equals greedy`,
+      tensors: { "scratch.logits": stats("scratch.logits", buf) },
+      logits: Array.from(buf),
+      kept: keep,
+      grey: keep.map((v) => !v),
+      winner: greedyId
+    });
+  } else {
+    workIds = Array.from({ length: buf.length }, (_, i) => i);
+    workLogits = Array.from(buf);
+  }
+  const scaled = Float32Array.from(workLogits, (v) => v / temp);
+  const scaledFull = new Float32Array(buf.length);
+  for (let i = 0; i < workIds.length; i++) {
+    const id = workIds[i];
+    if (id !== void 0) scaledFull[id] = scaled[i] ?? 0;
+  }
+  push({
+    op: "scale",
+    note: `logits / temp  temp = ${temp}  seed ${seed} first draw is mulberry32`,
+    tensors: { scaled: stats("scaled", scaledFull) },
+    scaled: Array.from(scaledFull),
+    kept: keep,
+    grey: keep.map((v) => !v)
+  });
+  const probsWork = Float32Array.from(scaled);
+  softmaxInPlace(probsWork);
+  const probsFull = new Float32Array(buf.length);
+  for (let i = 0; i < workIds.length; i++) {
+    const id = workIds[i];
+    if (id !== void 0) probsFull[id] = probsWork[i] ?? 0;
+  }
+  push({
+    op: "softmax",
+    note: "softmax on the kept set",
+    tensors: { probs: stats("probs", probsFull) },
+    probs: Array.from(probsFull),
+    kept: keep,
+    grey: keep.map((v) => !v)
+  });
+  const dartRng = mulberry32(seed);
+  const u = dartRng();
+  const cdf = new Float32Array(buf.length);
+  let acc = 0;
+  for (let i = 0; i < buf.length; i++) {
+    acc += probsFull[i] ?? 0;
+    cdf[i] = acc;
+  }
+  const dart = dartFrames(probsWork, u);
+  const dartMapped = dart.map((d) => ({
+    i: workIds[d.i] ?? d.i,
+    acc: d.acc,
+    landed: d.landed
+  }));
+  push({
+    op: "dart",
+    note: `u = mulberry32(${seed})() = ${u.toFixed(10)}  inverse-CDF`,
+    tensors: { cdf: stats("cdf", cdf) },
+    probs: Array.from(probsFull),
+    cdf: Array.from(cdf),
+    u,
+    winner: sampledId,
+    dart: dartMapped,
+    kept: keep,
+    grey: keep.map((v) => !v)
+  });
+  push({
+    op: "pick",
+    note: `sampled t${sampledId}  greedy would be t${greedyId}`,
+    tensors: { "scratch.logits": stats("scratch.logits", buf) },
+    logits: Array.from(buf),
+    winner: sampledId,
+    u
+  });
+  return {
+    greedyId,
+    sampledId,
+    temp,
+    topK: k,
+    seed,
+    u,
+    rngCalled: true,
+    events
+  };
+}
+
+// src/viz/q8-block.ts
+var Q8_FIXTURE_SCALE_BITS = 15360;
+var Q8_FIXTURE_QS = Int8Array.from({ length: QK8_0 }, (_, i) => i - 16);
+function q8SynthRow() {
+  return Float32Array.from({ length: QK8_0 }, (_, i) => Math.sin(i + 1));
+}
+function packQ8Fixture(scaleBits = Q8_FIXTURE_SCALE_BITS, qs = Q8_FIXTURE_QS) {
+  if (qs.length !== QK8_0) throw new Error(`Q8 fixture qs length ${qs.length} != ${QK8_0}`);
+  const bytes = new Uint8Array(BLOCK_Q8_0_BYTES);
+  const view2 = new DataView(bytes.buffer);
+  view2.setUint16(0, scaleBits, true);
+  for (let i = 0; i < QK8_0; i++) view2.setInt8(2 + i, qs[i] ?? 0);
+  return bytes;
+}
+function stats2(name, data) {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i] ?? 0;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (data.length === 0) {
+    min = 0;
+    max = 0;
+  }
+  return { name, shape: [data.length], data: Array.from(data), min, max };
+}
+function runQ8Trace(x = q8SynthRow()) {
+  if (x.length !== QK8_0) {
+    throw new Error(`Q8 scene wants ${QK8_0} floats, got ${x.length}`);
+  }
+  const packedFix = packQ8Fixture();
+  const yFix = new Float32Array(QK8_0);
+  dequantRowQ8_0(packedFix, QK8_0, yFix);
+  const dFix = f16ToF32(Q8_FIXTURE_SCALE_BITS);
+  const src = Float32Array.from(x);
+  let amax = 0;
+  for (let i = 0; i < QK8_0; i++) {
+    const v = Math.abs(src[i] ?? 0);
+    if (v > amax) amax = v;
+  }
+  const d = amax / 127;
+  const dBits = f32ToF16(d);
+  const dStored = f16ToF32(dBits);
+  const id = dStored === 0 ? 0 : 1 / dStored;
+  const qs = [];
+  for (let i = 0; i < QK8_0; i++) qs.push(roundf((src[i] ?? 0) * id));
+  const packed = new Uint8Array(BLOCK_Q8_0_BYTES);
+  quantizeRowQ8_0(src, QK8_0, packed);
+  const y = new Float32Array(QK8_0);
+  dequantRowQ8_0(packed, QK8_0, y);
+  const err = Float32Array.from({ length: QK8_0 }, (_, i) => (src[i] ?? 0) - (y[i] ?? 0));
+  const events = [];
+  const push = (e) => {
+    events.push({ t: events.length, scope: "quant", pos: 0, token: 0, ...e });
+  };
+  push({
+    op: "packed",
+    note: `block_q8_0  ${BLOCK_Q8_0_BYTES} bytes  f16 scale + 32 int8  fixture d bits 0x${Q8_FIXTURE_SCALE_BITS.toString(16)}`,
+    tensors: { packed: stats2("packed", packedFix) },
+    packed: Array.from(packedFix),
+    dBits: Q8_FIXTURE_SCALE_BITS,
+    d: dFix,
+    qs: Array.from(Q8_FIXTURE_QS)
+  });
+  push({
+    op: "dequant",
+    note: "y[j] = qs[j] * d   fixture d = 1  qs[i] = i \u2212 16",
+    tensors: { y: stats2("y", yFix) },
+    d: dFix,
+    dBits: Q8_FIXTURE_SCALE_BITS,
+    qs: Array.from(Q8_FIXTURE_QS),
+    y: Array.from(yFix)
+  });
+  push({
+    op: "floats",
+    note: "synthetic 32-wide row  quantize_row_q8_0",
+    tensors: { x: stats2("x", src) },
+    x: Array.from(src)
+  });
+  push({
+    op: "amax",
+    note: `amax = ${amax}  d = amax / 127`,
+    tensors: { x: stats2("x", src) },
+    x: Array.from(src),
+    amax,
+    d
+  });
+  push({
+    op: "scale",
+    note: `d stored as f16 (round-to-nearest-even)  bits 0x${dBits.toString(16)}  f16ToF32 = ${dStored}`,
+    tensors: { x: stats2("x", src) },
+    x: Array.from(src),
+    amax,
+    d: dStored,
+    dBits
+  });
+  push({
+    op: "roundf",
+    note: "qs[j] = roundf(x[j] / d)  halfway away from zero, not Math.round",
+    tensors: { qs: stats2("qs", qs) },
+    x: Array.from(src),
+    qs,
+    d: dStored,
+    dBits
+  });
+  push({
+    op: "reconstruct",
+    note: "y[j] = qs[j] * d   same kernel as dequantRowQ8_0",
+    tensors: { y: stats2("y", y) },
+    y: Array.from(y),
+    qs,
+    d: dStored
+  });
+  push({
+    op: "error",
+    note: "x \u2212 y  Q8_0 is lossy; identity is tokens, not bit-identical logits",
+    tensors: { err: stats2("err", err) },
+    x: Array.from(src),
+    y: Array.from(y),
+    err: Array.from(err)
+  });
+  return {
+    fixtureY: Array.from(yFix),
+    fixtureD: dFix,
+    events
+  };
+}
 export {
   GEMV_OPS,
   GOLDEN_LOGITS,
+  Q8_FIXTURE_QS,
+  Q8_FIXTURE_SCALE_BITS,
+  QWEN2_SPLIT_PATTERN,
   SOFTMAX_FRAME_NAMES,
   TINY_TOKENS,
+  TOKENIZE_FIXTURES,
   gemvPrefixY,
   gemvRowDot,
   isGemvOp,
+  packQ8Fixture,
+  q8SynthRow,
+  runQ8Trace,
+  runSampleTrace,
   runTinyTrace,
+  runTokenizeTrace,
   softmaxFrames,
   tinyConfig,
   tinyFill

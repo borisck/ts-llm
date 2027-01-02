@@ -10,7 +10,13 @@
   <body>
     <header>
       <div class="brand">ts-llm <span class="mode">live</span></div>
-      <div class="prompt-edit">
+      <nav id="scenes" class="scenes" aria-label="scene">
+        <button type="button" data-scene="decode" class="current">decode</button>
+        <button type="button" data-scene="tokenize">tokenize</button>
+        <button type="button" data-scene="sample">sample</button>
+        <button type="button" data-scene="q8">q8</button>
+      </nav>
+      <div id="decode-edit" class="prompt-edit">
         <label>canned
           <select id="canned">
             <option value="3,7">[3, 7] golden</option>
@@ -21,6 +27,17 @@
         </label>
         <label>t0 <select id="tok0"></select></label>
         <label>t1 <select id="tok1"></select></label>
+      </div>
+      <div id="tokenize-edit" class="prompt-edit" hidden>
+        <label>fixture <select id="tok-fixture"></select></label>
+        <label class="tok-text">text <input id="tok-text" type="text" value="Hello" spellcheck="false" /></label>
+        <label><input id="tok-chatml" type="checkbox" /> ChatML</label>
+        <label><input id="tok-think" type="checkbox" checked /> think</label>
+      </div>
+      <div id="sample-edit" class="prompt-edit" hidden>
+        <label>temp <input id="temp" type="range" min="0" max="20" value="0" /> <span id="temp-val">0</span></label>
+        <label>top-k <input id="topk" type="range" min="0" max="16" value="0" /> <span id="topk-val">0</span></label>
+        <label>seed <input id="seed" type="number" min="0" step="1" value="0" /></label>
       </div>
       <div id="prompt" class="prompt"></div>
       <div id="meta" class="meta"></div>

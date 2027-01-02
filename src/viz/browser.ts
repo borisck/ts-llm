@@ -15,3 +15,15 @@ export {
 } from "./step-into.ts";
 export type { GemvInto, GemvOp, SoftmaxFrame, SoftmaxFrameName } from "./step-into.ts";
 export { GOLDEN_LOGITS, TINY_TOKENS, tinyConfig, tinyFill } from "./tiny.ts";
+export { runTokenizeTrace, TOKENIZE_FIXTURES, QWEN2_SPLIT_PATTERN } from "./tokenize.ts";
+export type { TokenizeEvent, TokenizeTrace } from "./tokenize.ts";
+export { runSampleTrace } from "./sample-trace.ts";
+export type { SampleEvent, SampleTrace } from "./sample-trace.ts";
+export {
+  packQ8Fixture,
+  Q8_FIXTURE_QS,
+  Q8_FIXTURE_SCALE_BITS,
+  q8SynthRow,
+  runQ8Trace,
+} from "./q8-block.ts";
+export type { Q8Event, Q8Trace } from "./q8-block.ts";

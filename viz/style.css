@@ -69,13 +69,41 @@ footer {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-.prompt-edit select {
+.prompt-edit[hidden] {
+  display: none;
+}
+
+.scenes {
+  display: flex;
+  gap: 0.2rem;
+}
+
+.scenes button.current {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.prompt-edit select,
+.prompt-edit input[type="text"],
+.prompt-edit input[type="number"] {
   background: #212833;
   color: var(--text);
   border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0.2rem 0.35rem;
   font: inherit;
+}
+
+.prompt-edit input[type="text"] {
+  width: 12rem;
+}
+
+.prompt-edit input[type="number"] {
+  width: 4.5rem;
+}
+
+.prompt-edit input[type="checkbox"] {
+  vertical-align: middle;
 }
 
 .prompt {
@@ -291,6 +319,34 @@ main {
 #error {
   margin: 1rem;
   color: var(--bad);
+}
+
+.chip {
+  display: inline-block;
+  padding: 0.12rem 0.4rem;
+  margin: 0.1rem 0.15rem 0.1rem 0;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.chip.pick {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.chip.special {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.chip.empty {
+  color: var(--bad);
+}
+
+#numbers .hex {
+  word-break: break-all;
+  color: var(--muted);
 }
 
 @media (max-width: 900px) {

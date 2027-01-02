@@ -5,7 +5,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { openGguf, parseGgufBytes } from "../src/gguf/reader.ts";
-import { loadTokenizer, TokenType } from "../src/tokenizer/bpe.ts";
+import { TokenType } from "../src/tokenizer/bpe.ts";
+import { loadTokenizer } from "../src/tokenizer/load.ts";
 import {
   foldContraction,
   gpt2ByteDecode,

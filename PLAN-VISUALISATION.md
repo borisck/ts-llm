@@ -322,7 +322,7 @@ Same discipline as PLAN.md: exit criterion before the next phase. Engine identit
 - [x] V0 — trace sibling
 - [x] V1 — recorded tiny-net page
 - [x] V2 — live in-tab tiny net
-- [ ] V3 — tokenizer + sample + Q8 scenes
+- [x] V3 — tokenizer + sample + Q8 scenes
 - [ ] V4 — identity-trap toggles
 - [ ] V5 — optional live 0.6B summaries
 
@@ -355,9 +355,9 @@ Exit: change token 7 → 8 in the UI, step, logits change, no network.
 
 ### V3 — tokenizer, sample, Q8
 
-- [ ] Scene T with a **fixture** string list (the Phase 4 tokenizer fixtures), still matching `llama-tokenize` ids. In-tab encode needs either a stub vocab or a trimmed GGUF metadata JSON (tokens + merges + types). Do not ship the 0.6B weight blob to teach BPE.
-- [ ] Scene S with temp / top-k / seed sliders; greedy checksum unchanged at temp 0.
-- [ ] Scene Q on a hand-built `block_q8_0` (the existing unit test in `tests/quant.test.ts` is the fixture).
+- [x] Scene T with a **fixture** string list (the Phase 4 tokenizer fixtures), still matching `llama-tokenize` ids. In-tab encode needs either a stub vocab or a trimmed GGUF metadata JSON (tokens + merges + types). Do not ship the 0.6B weight blob to teach BPE.
+- [x] Scene S with temp / top-k / seed sliders; greedy checksum unchanged at temp 0.
+- [x] Scene Q on a hand-built `block_q8_0` (the existing unit test in `tests/quant.test.ts` is the fixture).
 
 Exit: three extra scenes reachable from the same page; tokenizer ids on `"Hello"` match the Phase 4 fixture.
 
@@ -389,6 +389,10 @@ src/
     tiny.ts                # tinyConfig / tinyFill / GOLDEN_LOGITS
     run.ts                 # V2: runTinyTrace (no fs)
     step-into.ts           # GEMV row + softmax frames
+    tokenize.ts            # V3 Scene T
+    sample-trace.ts        # V3 Scene S
+    q8-block.ts            # V3 Scene Q
+    tokenizer-vocab.ts     # trimmed Qwen3 vocab for fixtures
     browser.ts             # in-tab entry; bundled
 viz/
   index.html

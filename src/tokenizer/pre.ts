@@ -1,11 +1,14 @@
 /**
  * llama.cpp `qwen2` pre-tokenizer plus the GPT-2 byte maps used after the split.
  *
- * Split is a port of `unicode_split_qwen2`:
- * `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+ * Split is a port of `unicode_split_qwen2` (`QWEN2_SPLIT_PATTERN`).
  *
  * Whitespace is llama.cpp `unicode_set_whitespace`, not JS `\s`.
  */
+
+/** llama.cpp `unicode_regex_split` pattern for `qwen2`. Shown on Scene T. */
+export const QWEN2_SPLIT_PATTERN =
+  "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 const OUT_OF_RANGE = 0xffffffff;
 

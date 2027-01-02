@@ -1,14 +1,10 @@
 /**
- * GPT-2 byte-level BPE loaded from GGUF, with llama.cpp special-token partition
- * and the `qwen2` pre-split. `add_bos` follows the file (false for Qwen3).
+ * GPT-2 byte-level BPE with llama.cpp special-token partition and the `qwen2`
+ * pre-split. `add_bos` follows the spec (false for Qwen3).
+ *
+ * GGUF loading lives in `load.ts` so the viz bundle can encode without the reader.
  */
 
-import {
-  metadataArray,
-  metadataNumber,
-  metadataString,
-  type GgufFile,
-} from "../gguf/reader.ts";
 import { gpt2ByteEncode, gpt2EncodedToBytes, splitQwen2 } from "./pre.ts";
 
 export const TokenType = {
@@ -51,6 +47,42 @@ export type Tokenizer = {
   tokenBytes(id: number, opts?: DecodeOptions): Uint8Array;
 };
 
+/** One vocab entry. `id` is the GGUF / llama.cpp token id (sparse-friendly). */
+export type VocabPiece = {
+  id: number;
+  text: string;
+  type: number;
+};
+
+/** One BPE merge. `rank` is the original merges-array index (lower wins). */
+export type VocabMerge = {
+  rank: number;
+  left: string;
+  right: string;
+};
+
+export type TokenizerSpec = {
+  model: string;
+  pre: string;
+  pieces: VocabPiece[];
+  merges: VocabMerge[];
+  addBos: boolean;
+  addEos: boolean;
+  bosTokenId?: number;
+  eosTokenId?: number;
+  eotTokenId?: number;
+};
+
+export type SpecialToken = {
+  id: number;
+  text: string;
+  type: number;
+};
+
+export type TextFragment = { kind: "text"; text: string };
+export type TokenFragment = { kind: "token"; id: number };
+export type Fragment = TextFragment | TokenFragment;
+
 type Symbol = {
   prev: number;
   next: number;
@@ -64,21 +96,17 @@ type Bigram = {
   size: number;
 };
 
-function requireStringArray(file: GgufFile, key: string): string[] {
-  const raw = metadataArray(file.metadata, key);
-  if (raw === undefined) {
-    throw new Error(`missing GGUF metadata key ${key}`);
-  }
-  const out: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const v = raw[i];
-    if (typeof v !== "string") {
-      throw new Error(`${key}[${i}] is not a string`);
-    }
-    out.push(v === "" ? `[EMPTY_${i}]` : v);
-  }
-  return out;
-}
+export type BpeMergePick = {
+  left: number;
+  right: number;
+  rank: number;
+  merged: string;
+};
+
+export type BpeMergeFrame = {
+  symbols: string[];
+  pick?: BpeMergePick;
+};
 
 function better(a: Bigram, b: Bigram): boolean {
   return a.rank < b.rank || (a.rank === b.rank && a.left < b.left);
@@ -102,7 +130,51 @@ function popBest(queue: Bigram[]): Bigram | undefined {
   return item;
 }
 
-function bpeMerge(encoded: string, ranks: Map<string, number>, tokenToId: Map<string, number>): number[] {
+function liveSymbols(symbols: readonly Symbol[]): string[] {
+  const out: string[] = [];
+  for (const sym of symbols) {
+    if (sym.piece.length > 0) out.push(sym.piece);
+  }
+  return out;
+}
+
+function liveIndex(symbols: readonly Symbol[], abs: number): number {
+  let n = 0;
+  for (let i = 0; i < abs; i++) {
+    if ((symbols[i]?.piece.length ?? 0) > 0) n++;
+  }
+  return n;
+}
+
+function idsFromSymbols(
+  symbols: readonly Symbol[],
+  tokenToId: Map<string, number>,
+): number[] {
+  const ids: number[] = [];
+  const emit = (piece: string): void => {
+    const id = tokenToId.get(piece);
+    if (id !== undefined) {
+      ids.push(id);
+      return;
+    }
+    if (piece.length > 1) {
+      for (const ch of piece) emit(ch);
+      return;
+    }
+    throw new Error(`BPE piece not in vocab: ${JSON.stringify(piece)}`);
+  };
+  for (const sym of symbols) {
+    if (sym.piece.length > 0) emit(sym.piece);
+  }
+  return ids;
+}
+
+function mergeOnce(
+  encoded: string,
+  ranks: Map<string, number>,
+  tokenToId: Map<string, number>,
+  frames: BpeMergeFrame[] | undefined,
+): number[] {
   const chars = [...encoded];
   if (chars.length === 0) return [];
 
@@ -146,6 +218,18 @@ function bpeMerge(encoded: string, ranks: Map<string, number>, tokenToId: Map<st
       continue;
     }
 
+    if (frames) {
+      frames.push({
+        symbols: liveSymbols(symbols),
+        pick: {
+          left: liveIndex(symbols, bigram.left),
+          right: liveIndex(symbols, bigram.right),
+          rank: bigram.rank,
+          merged: leftSym.piece + rightSym.piece,
+        },
+      });
+    }
+
     leftSym.piece += rightSym.piece;
     rightSym.piece = "";
     leftSym.next = rightSym.next;
@@ -157,33 +241,47 @@ function bpeMerge(encoded: string, ranks: Map<string, number>, tokenToId: Map<st
     addBigram(bigram.left, leftSym.next);
   }
 
-  const ids: number[] = [];
-  const emit = (piece: string): void => {
-    const id = tokenToId.get(piece);
-    if (id !== undefined) {
-      ids.push(id);
-      return;
-    }
-    if (piece.length > 1) {
-      for (const ch of piece) emit(ch);
-      return;
-    }
-    throw new Error(`BPE piece not in vocab: ${JSON.stringify(piece)}`);
-  };
+  if (frames) frames.push({ symbols: liveSymbols(symbols) });
 
-  for (const sym of symbols) {
-    if (sym.piece.length > 0) emit(sym.piece);
-  }
-  return ids;
+  return idsFromSymbols(symbols, tokenToId);
 }
 
-type Fragment =
-  | { kind: "text"; text: string }
-  | { kind: "token"; id: number };
+function bpeMerge(encoded: string, ranks: Map<string, number>, tokenToId: Map<string, number>): number[] {
+  return mergeOnce(encoded, ranks, tokenToId, undefined);
+}
 
-function partitionSpecials(
+/**
+ * Same BPE as encode, plus one frame per applied merge (and the initial split).
+ * `pick.left` is the index in `symbols` of the just-merged piece.
+ */
+export function bpeMergeFrames(
+  encoded: string,
+  ranks: Map<string, number>,
+  tokenToId: Map<string, number>,
+): { ids: number[]; frames: BpeMergeFrame[] } {
+  const frames: BpeMergeFrame[] = [];
+  const ids = mergeOnce(encoded, ranks, tokenToId, frames);
+  return { ids, frames };
+}
+
+export function parseMerge(merge: string): { left: string; right: string } {
+  const sep = merge.length > 0 ? merge.indexOf(" ", 1) : -1;
+  const left = sep < 0 ? merge : merge.slice(0, sep);
+  const right = sep < 0 ? "" : merge.slice(sep + 1);
+  return { left, right };
+}
+
+export function ranksFromMerges(merges: readonly VocabMerge[]): Map<string, number> {
+  const ranks = new Map<string, number>();
+  for (const m of merges) {
+    ranks.set(`${m.left}\0${m.right}`, m.rank);
+  }
+  return ranks;
+}
+
+export function partitionSpecials(
   text: string,
-  specials: readonly { id: number; text: string; type: number }[],
+  specials: readonly SpecialToken[],
   parseSpecial: boolean,
 ): Fragment[] {
   let frags: Fragment[] = [{ kind: "text", text }];
@@ -230,62 +328,52 @@ function pieceBytes(token: string, type: number, special: boolean): Uint8Array {
   return new Uint8Array(0);
 }
 
-export function loadTokenizer(file: GgufFile): Tokenizer {
-  const model = metadataString(file.metadata, "tokenizer.ggml.model") ?? "";
+function requireModelPre(model: string, pre: string): void {
   if (model !== "gpt2") {
     throw new Error(`unsupported tokenizer.ggml.model ${JSON.stringify(model)} (want "gpt2")`);
   }
-  const pre = metadataString(file.metadata, "tokenizer.ggml.pre") ?? "";
   if (pre !== "qwen2") {
     throw new Error(`unsupported tokenizer.ggml.pre ${JSON.stringify(pre)} (want "qwen2")`);
   }
+}
 
-  const tokens = requireStringArray(file, "tokenizer.ggml.tokens");
-  const merges = requireStringArray(file, "tokenizer.ggml.merges");
+/** Build a tokenizer from a dense or sparse vocab spec. No GGUF. */
+export function createTokenizer(spec: TokenizerSpec): Tokenizer {
+  requireModelPre(spec.model, spec.pre);
 
-  const rawTypes = metadataArray(file.metadata, "tokenizer.ggml.token_type");
-  const tokenTypes: number[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const t = rawTypes?.[i];
-    tokenTypes.push(typeof t === "number" ? t : TokenType.Normal);
-  }
-
+  let maxId = -1;
   const tokenToId = new Map<string, number>();
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (tok !== undefined) tokenToId.set(tok, i);
+  for (const p of spec.pieces) {
+    if (!Number.isInteger(p.id) || p.id < 0) {
+      throw new Error(`token id ${p.id} must be a non-negative integer`);
+    }
+    if (p.id > maxId) maxId = p.id;
+    tokenToId.set(p.text, p.id);
   }
 
-  const ranks = new Map<string, number>();
-  for (let i = 0; i < merges.length; i++) {
-    const merge = merges[i];
-    if (merge === undefined) continue;
-    const sep = merge.length > 0 ? merge.indexOf(" ", 1) : -1;
-    const left = sep < 0 ? merge : merge.slice(0, sep);
-    const right = sep < 0 ? "" : merge.slice(sep + 1);
-    ranks.set(`${left}\0${right}`, i);
+  const tokens: string[] = new Array(maxId + 1);
+  const tokenTypes: number[] = new Array(maxId + 1);
+  for (const p of spec.pieces) {
+    tokens[p.id] = p.text;
+    tokenTypes[p.id] = p.type;
   }
 
-  const specials: { id: number; text: string; type: number }[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const type = tokenTypes[i] ?? TokenType.Normal;
-    const text = tokens[i];
-    if (text === undefined) continue;
-    if (type === TokenType.Control || type === TokenType.UserDefined || type === TokenType.Unknown) {
-      specials.push({ id: i, text, type });
+  const ranks = ranksFromMerges(spec.merges);
+
+  const specials: SpecialToken[] = [];
+  for (const p of spec.pieces) {
+    if (p.type === TokenType.Control || p.type === TokenType.UserDefined || p.type === TokenType.Unknown) {
+      specials.push({ id: p.id, text: p.text, type: p.type });
     }
   }
   specials.sort((a, b) => b.text.length - a.text.length || a.id - b.id);
 
-  const addBos = file.metadata.get("tokenizer.ggml.add_bos_token") === true;
-  const addEos = file.metadata.get("tokenizer.ggml.add_eos_token") === true;
-  const bosTokenId = metadataNumber(file.metadata, "tokenizer.ggml.bos_token_id");
-  const eosTokenId = metadataNumber(file.metadata, "tokenizer.ggml.eos_token_id");
+  const addBos = spec.addBos;
+  const addEos = spec.addEos;
+  const bosTokenId = spec.bosTokenId;
+  const eosTokenId = spec.eosTokenId;
   const eotTokenId =
-    metadataNumber(file.metadata, "tokenizer.ggml.eot_token_id") ??
-    tokenToId.get("<|im_end|>") ??
-    tokenToId.get("<|eot_id|>") ??
-    eosTokenId;
+    spec.eotTokenId ?? tokenToId.get("<|im_end|>") ?? tokenToId.get("<|eot_id|>") ?? eosTokenId;
 
   const tokenBytes = (id: number, opts: DecodeOptions = {}): Uint8Array => {
     const special = opts.special !== false;
@@ -344,8 +432,8 @@ export function loadTokenizer(file: GgufFile): Tokenizer {
   };
 
   return {
-    model,
-    pre,
+    model: spec.model,
+    pre: spec.pre,
     tokens,
     tokenTypes,
     bosTokenId,
@@ -357,4 +445,22 @@ export function loadTokenizer(file: GgufFile): Tokenizer {
     decode,
     tokenBytes,
   };
+}
+
+/** Specials used by encode, longest-first (same order as createTokenizer). */
+export function specialsFromSpec(spec: TokenizerSpec): SpecialToken[] {
+  const specials: SpecialToken[] = [];
+  for (const p of spec.pieces) {
+    if (p.type === TokenType.Control || p.type === TokenType.UserDefined || p.type === TokenType.Unknown) {
+      specials.push({ id: p.id, text: p.text, type: p.type });
+    }
+  }
+  specials.sort((a, b) => b.text.length - a.text.length || a.id - b.id);
+  return specials;
+}
+
+export function tokenToIdFromSpec(spec: TokenizerSpec): Map<string, number> {
+  const tokenToId = new Map<string, number>();
+  for (const p of spec.pieces) tokenToId.set(p.text, p.id);
+  return tokenToId;
 }

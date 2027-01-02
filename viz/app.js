@@ -1,4 +1,12 @@
-import { runTinyTrace, softmaxFrames } from "./tiny-engine.js";
+import {
+  QWEN2_SPLIT_PATTERN,
+  runQ8Trace,
+  runSampleTrace,
+  runTinyTrace,
+  runTokenizeTrace,
+  softmaxFrames,
+  TOKENIZE_FIXTURES,
+} from "./tiny-engine.js";
 
 const PIPELINE = [
   "embed",
@@ -17,6 +25,10 @@ const PIPELINE = [
   "lm_head",
   "sample",
 ];
+
+const TOKENIZE_PIPELINE = ["chatml", "codepoints", "specials", "split", "bytes", "merge", "ids", "decode"];
+const SAMPLE_PIPELINE = ["logits", "topk", "scale", "softmax", "dart", "pick"];
+const Q8_PIPELINE = ["packed", "dequant", "floats", "amax", "scale", "roundf", "reconstruct", "error"];
 
 const OP_INFO = {
   embed: {
@@ -98,11 +110,15 @@ const OP_INFO = {
 
 const $ = (id) => document.getElementById(id);
 
+let scene = "decode";
 let trace = null;
+let tokTrace = null;
+let sampleTrace = null;
+let q8Trace = null;
 let index = 0;
 let playing = false;
 let timer = 0;
-/** @type {{ kind: "gemv", row: number } | { kind: "softmax", frame: number } | null} */
+/** @type {{ kind: "gemv", row: number } | { kind: "softmax", frame: number } | { kind: "merge", frame: number } | { kind: "dart", frame: number } | { kind: "roundf", j: number } | null} */
 let into = null;
 
 function fmt(v, digits = 4) {
@@ -147,22 +163,42 @@ function color(v, scale) {
   return `rgb(255, ${Math.round(255 - 185 * t)}, ${Math.round(255 - 185 * t)})`;
 }
 
+function activeEvents() {
+  if (scene === "tokenize") return tokTrace?.events ?? [];
+  if (scene === "sample") return sampleTrace?.events ?? [];
+  if (scene === "q8") return q8Trace?.events ?? [];
+  return trace?.events ?? [];
+}
+
 function eventAt() {
-  return trace.events[index];
+  return activeEvents()[index];
+}
+
+function pipelineOps() {
+  if (scene === "tokenize") return TOKENIZE_PIPELINE;
+  if (scene === "sample") return SAMPLE_PIPELINE;
+  if (scene === "q8") return Q8_PIPELINE;
+  return PIPELINE;
 }
 
 function startIndex() {
+  if (scene !== "decode" || !trace) return 0;
   const pos = Math.max(0, trace.tokens.length - 1);
   const i = trace.events.findIndex((e) => e.pos === pos);
   return i < 0 ? 0 : i;
 }
 
 function isGoldenTokens() {
-  return trace.tokens.length === 2 && trace.tokens[0] === 3 && trace.tokens[1] === 7;
+  return trace && trace.tokens.length === 2 && trace.tokens[0] === 3 && trace.tokens[1] === 7;
 }
 
 function canStepInto(ev) {
-  return Boolean(ev?.gemv) || ev?.op === "gqa";
+  if (!ev) return false;
+  if (scene === "decode") return Boolean(ev.gemv) || ev.op === "gqa";
+  if (scene === "tokenize") return ev.op === "merge" && (ev.merge?.frames?.length ?? 0) > 1;
+  if (scene === "sample") return ev.op === "dart" && (ev.dart?.length ?? 0) > 1;
+  if (scene === "q8") return ev.op === "roundf" && (ev.qs?.length ?? 0) > 1;
+  return false;
 }
 
 function lmHeadLogits() {
@@ -173,6 +209,13 @@ function lmHeadLogits() {
     }
   }
   return null;
+}
+
+function sampleOpts() {
+  const temp = Number($("temp").value) / 10;
+  const topK = Number($("topk").value);
+  const seed = Number($("seed").value);
+  return { temp, topK, seed: Number.isInteger(seed) ? seed : 0 };
 }
 
 function fitCanvas(canvas) {
@@ -205,7 +248,7 @@ function drawHeatmap(ctx, x, y, w, h, data, shape, scale, title) {
   }
 }
 
-function drawBars(ctx, x, y, w, h, data, scale, winner, title) {
+function drawBars(ctx, x, y, w, h, data, scale, winner, title, grey) {
   ctx.fillStyle = "#8b939e";
   ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
   ctx.textAlign = "left";
@@ -222,7 +265,8 @@ function drawBars(ctx, x, y, w, h, data, scale, winner, title) {
   for (let i = 0; i < n; i++) {
     const v = data[i] ?? 0;
     const bh = (v / scale) * (h / 2);
-    ctx.fillStyle = i === winner ? "#3dcc8a" : v >= 0 ? "#e07070" : "#6b9fff";
+    const dropped = grey?.[i];
+    ctx.fillStyle = dropped ? "#3a424e" : i === winner ? "#3dcc8a" : v >= 0 ? "#e07070" : "#6b9fff";
     const bx = x + i * (bw + gap);
     if (bh >= 0) ctx.fillRect(bx, mid - bh, bw, bh);
     else ctx.fillRect(bx, mid, bw, -bh);
@@ -354,6 +398,217 @@ function drawSoftmaxInto(ctx, pad, innerW, innerH, ev, frame) {
   );
 }
 
+function drawChips(ctx, x, y, w, items, pick) {
+  ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+  let cx = x;
+  let cy = y;
+  const h = 22;
+  for (let i = 0; i < items.length; i++) {
+    const label = items[i];
+    const tw = ctx.measureText(label).width + 12;
+    if (cx + tw > x + w) {
+      cx = x;
+      cy += h + 6;
+    }
+    ctx.fillStyle = i === pick?.left || i === pick?.right ? "#3a2e10" : "#212833";
+    ctx.strokeStyle = i === pick?.left || i === pick?.right ? "#e0b040" : "#2a313c";
+    ctx.fillRect(cx, cy, tw, h);
+    ctx.strokeRect(cx, cy, tw, h);
+    ctx.fillStyle = "#d7dbe3";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, cx + 6, cy + h / 2);
+    ctx.textBaseline = "alphabetic";
+    cx += tw + 6;
+  }
+  return cy + h - y;
+}
+
+function hexBytes(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+}
+
+function drawTokenize(ctx, pad, innerW, innerH, ev) {
+  ctx.fillStyle = "#8b939e";
+  ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+  ctx.textAlign = "left";
+
+  if (ev.op === "chatml" && ev.chatml) {
+    ctx.fillText("applyChatTemplate →", pad, pad);
+    wrapText(ctx, ev.chatml.wrapped, pad, pad + 22, innerW, innerH - 22);
+    return;
+  }
+  if (ev.op === "codepoints" && ev.codepoints) {
+    const labels = ev.codepoints.map((c) => `${c.ch === " " ? "·" : c.ch} U+${c.cp.toString(16).toUpperCase()}`);
+    ctx.fillText("code points", pad, pad);
+    drawChips(ctx, pad, pad + 16, innerW, labels, null);
+    return;
+  }
+  if (ev.op === "specials" && ev.fragments) {
+    ctx.fillText("special-token partition  CONTROL / USER_DEFINED stay whole", pad, pad);
+    const labels = ev.fragments.map((f) => (f.kind === "token" ? `${f.text}  #${f.id}` : JSON.stringify(f.text)));
+    drawChips(ctx, pad, pad + 16, innerW, labels, null);
+    return;
+  }
+  if (ev.op === "split" && ev.spans) {
+    ctx.fillText(`qwen2 split  ${QWEN2_SPLIT_PATTERN}`, pad, pad);
+    const labels = ev.spans.map((s) => JSON.stringify(s.text));
+    drawChips(ctx, pad, pad + 28, innerW, labels, null);
+    if (ev.spans.some((s) => s.digitSplit)) {
+      ctx.fillStyle = "#e0b040";
+      ctx.fillText(`"t3" is two tokens: letter run, then \\p{N}`, pad, pad + innerH - 8);
+    }
+    return;
+  }
+  if (ev.op === "bytes" && ev.bytes) {
+    ctx.fillText("GPT-2 byte map  each UTF-8 byte → BPE alphabet char", pad, pad);
+    let y = pad + 20;
+    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    for (const row of ev.bytes) {
+      const bits = row.mapped.map((m) => `${m.byte.toString(16).padStart(2, "0")}→${m.ch === "Ġ" ? "Ġ" : m.ch}`).join("  ");
+      ctx.fillStyle = "#d7dbe3";
+      ctx.fillText(`${JSON.stringify(row.piece)}  ${bits}`, pad, y);
+      y += 18;
+      if (y > pad + innerH) break;
+    }
+    return;
+  }
+  if (ev.op === "merge" && ev.merge) {
+    const frames = ev.merge.frames;
+    const fi = into?.kind === "merge" ? into.frame : frames.length - 1;
+    const frame = frames[Math.max(0, Math.min(fi, frames.length - 1))];
+    ctx.fillText(
+      `BPE ${JSON.stringify(ev.merge.piece)}  frame ${fi + 1}/${frames.length}` +
+        (frame?.pick ? `  rank ${frame.pick.rank} → ${JSON.stringify(frame.pick.merged)}` : "  done"),
+      pad,
+      pad,
+    );
+    drawChips(ctx, pad, pad + 20, innerW, frame?.symbols ?? [], frame?.pick);
+    return;
+  }
+  if (ev.op === "ids" && ev.ids) {
+    ctx.fillText(`ids  add_bos = false`, pad, pad);
+    drawChips(
+      ctx,
+      pad,
+      pad + 20,
+      innerW,
+      ev.ids.map((t) => `${t.id}:${t.text}`),
+      null,
+    );
+    return;
+  }
+  if (ev.op === "decode" && ev.decode) {
+    ctx.fillText("tokenBytes → Utf8TokenDecoder", pad, pad);
+    let y = pad + 22;
+    ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+    for (const row of ev.decode) {
+      const piece = row.piece.length === 0 ? "∅ empty piece" : JSON.stringify(row.piece);
+      ctx.fillStyle = row.piece.length === 0 ? "#e07070" : "#d7dbe3";
+      ctx.fillText(`#${row.id}  [${row.bytes.map((b) => b.toString(16).padStart(2, "0")).join(" ")}]  ${piece}`, pad, y);
+      y += 18;
+      if (y > pad + innerH) break;
+    }
+  }
+}
+
+function wrapText(ctx, text, x, y, maxW, maxH) {
+  ctx.fillStyle = "#d7dbe3";
+  ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const shown = text.replaceAll("\n", "\\n");
+  const words = shown.split(" ");
+  let line = "";
+  let cy = y;
+  for (const word of words) {
+    const next = line ? `${line} ${word}` : word;
+    if (ctx.measureText(next).width > maxW && line) {
+      ctx.fillText(line, x, cy);
+      cy += 18;
+      line = word;
+      if (cy > y + maxH) return;
+    } else line = next;
+  }
+  if (line) ctx.fillText(line, x, cy);
+}
+
+function drawSample(ctx, pad, innerW, innerH, ev) {
+  const data = ev.logits ?? ev.scaled ?? ev.probs ?? [];
+  const scale = Math.max(absMax(data), 1e-6);
+  const winner = ev.winner ?? -1;
+  if (ev.op === "dart") {
+    const cdf = ev.cdf ?? [];
+    drawBars(ctx, pad, pad + 8, innerW, innerH * 0.45, cdf, Math.max(absMax(cdf), 1), winner, `CDF  u = ${(ev.u ?? 0).toFixed(10)}`);
+    const uY = pad + 8 + innerH * 0.45 * (1 - (ev.u ?? 0));
+    ctx.strokeStyle = "#e0b040";
+    ctx.beginPath();
+    ctx.moveTo(pad, pad + 8 + innerH * 0.45 / 2);
+    ctx.stroke();
+    const fi = into?.kind === "dart" ? into.frame : (ev.dart?.length ?? 1) - 1;
+    const d = ev.dart?.[fi];
+    ctx.fillStyle = "#8b939e";
+    ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillText(
+      d ? `accumulate to id ${d.i}  acc = ${fmt(d.acc, 6)}${d.landed ? "  land" : ""}` : "",
+      pad,
+      pad + innerH * 0.52,
+    );
+    drawBars(ctx, pad, pad + innerH * 0.58, innerW, innerH * 0.38, ev.probs ?? [], 1, d?.landed ? d.i : winner, "probs", ev.grey);
+    void uY;
+    return;
+  }
+  const title =
+    ev.op === "logits"
+      ? "scratch.logits  [16]"
+      : ev.op === "scale"
+        ? "logits / temp"
+        : ev.op === "softmax"
+          ? "softmax"
+          : ev.op === "topk"
+            ? "top-k  grey = dropped"
+            : "sampled";
+  drawBars(ctx, pad, pad + 8, innerW, innerH - 8, data, scale, winner, title, ev.grey);
+}
+
+function drawQ8(ctx, pad, innerW, innerH, ev) {
+  if (ev.op === "packed" && ev.packed) {
+    ctx.fillStyle = "#8b939e";
+    ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillText(`34 bytes  scale f16 0x${(ev.dBits ?? 0).toString(16)}  then 32 × int8`, pad, pad);
+    ctx.fillStyle = "#d7dbe3";
+    ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+    wrapText(ctx, hexBytes(ev.packed), pad, pad + 24, innerW, innerH - 24);
+    return;
+  }
+  if (ev.op === "roundf" && ev.qs) {
+    const j = into?.kind === "roundf" ? into.j : ev.qs.length - 1;
+    const x = ev.x ?? [];
+    drawBars(ctx, pad, pad + 8, innerW, innerH * 0.42, ev.qs, Math.max(absMax(ev.qs), 1), j, `qs  roundf  highlighting j=${j}`);
+    ctx.fillStyle = "#8b939e";
+    ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillText(
+      `x[${j}] = ${fmt(x[j] ?? 0, 6)}  / d=${fmt(ev.d ?? 0, 6)}  → qs=${ev.qs[j]}`,
+      pad,
+      pad + innerH * 0.55,
+    );
+    if (x.length) drawBars(ctx, pad, pad + innerH * 0.62, innerW, innerH * 0.32, x, absMax(x), j, "x (floats)");
+    return;
+  }
+  const data = ev.err ?? ev.y ?? ev.x ?? ev.qs ?? [];
+  const winner = ev.op === "error" ? -1 : -1;
+  const title =
+    ev.op === "dequant"
+      ? `y = qs * d   d = ${fmt(ev.d ?? 0, 6)}`
+      : ev.op === "error"
+        ? "x − y  residual"
+        : ev.op === "amax"
+          ? `x  amax = ${fmt(ev.amax ?? 0, 6)}`
+          : ev.op === "scale"
+            ? `d = amax/127 stored f16  0x${(ev.dBits ?? 0).toString(16)}`
+            : ev.op === "reconstruct"
+              ? "reconstructed y"
+              : "x";
+  drawBars(ctx, pad, pad + 8, innerW, innerH - 8, data, Math.max(absMax(data), 1e-6), winner, title);
+}
+
 function drawStage(ev) {
   const canvas = $("canvas");
   const { ctx, w, h } = fitCanvas(canvas);
@@ -361,6 +616,20 @@ function drawStage(ev) {
   const pad = 28;
   const innerW = w - pad * 2;
   const innerH = h - pad * 2;
+
+  if (scene === "tokenize") {
+    drawTokenize(ctx, pad, innerW, innerH, ev);
+    return;
+  }
+  if (scene === "sample") {
+    drawSample(ctx, pad, innerW, innerH, ev);
+    return;
+  }
+  if (scene === "q8") {
+    drawQ8(ctx, pad, innerW, innerH, ev);
+    return;
+  }
+
   const scaleX = residualScale(ev.pos);
 
   if (into?.kind === "gemv" && ev.gemv) {
@@ -479,6 +748,7 @@ function drawSpark() {
   const canvas = $("spark");
   const { ctx, w, h } = fitCanvas(canvas);
   ctx.clearRect(0, 0, w, h);
+  if (scene !== "decode" || !trace) return;
   const pts = [];
   for (const e of trace.events) {
     const x = e.tensors["scratch.x"];
@@ -510,6 +780,32 @@ function drawSpark() {
 }
 
 function renderNumbers(ev) {
+  if (scene !== "decode") {
+    const rows = [["formula", ev.note ?? ""], ["src", srcFor(ev)]];
+    if (scene === "tokenize" && ev.op === "ids") {
+      rows.push(["ids", (ev.ids ?? []).map((t) => t.id).join(", ")]);
+      rows.push(["add_bos", String(tokTrace.addBos)]);
+    }
+    if (scene === "sample") {
+      rows.push(["temp", String(sampleTrace.temp)]);
+      rows.push(["top-k", String(sampleTrace.topK)]);
+      rows.push(["seed", String(sampleTrace.seed)]);
+      if (sampleTrace.u !== undefined) rows.push(["u", sampleTrace.u.toFixed(10)]);
+      rows.push(["greedy", `t${sampleTrace.greedyId}`]);
+      rows.push(["sampled", `t${sampleTrace.sampledId}`]);
+    }
+    if (scene === "q8" && ev.d !== undefined) rows.push(["d", fmt(ev.d, 6)]);
+    if (into?.kind === "merge") rows.push(["into", `merge frame ${into.frame + 1}`]);
+    if (into?.kind === "dart") rows.push(["into", `dart ${into.frame + 1}`]);
+    if (into?.kind === "roundf") rows.push(["into", `qs[${into.j}]`]);
+    $("numbers").innerHTML = `
+      <h2>${ev.op}</h2>
+      <p class="note">${ev.note ?? ""}</p>
+      <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
+    `;
+    return;
+  }
+
   const info = OP_INFO[ev.op] ?? { formula: "", src: "", primary: Object.keys(ev.tensors)[0] };
   const primary = ev.tensors[info.primary] ?? Object.values(ev.tensors)[0];
   const rows = [
@@ -558,19 +854,88 @@ function renderNumbers(ev) {
   `;
 }
 
-function renderPipeline(ev) {
-  const here = new Set(trace.events.filter((e) => e.pos === ev.pos).map((e) => e.op));
-  const reached = new Set();
-  for (const e of trace.events) {
-    if (e.pos === ev.pos && e.t <= ev.t) reached.add(e.op);
+function srcFor(ev) {
+  if (scene === "tokenize") {
+    if (ev.op === "split") return "src/tokenizer/pre.ts splitQwen2";
+    if (ev.op === "bytes") return "src/tokenizer/pre.ts gpt2ByteEncode";
+    if (ev.op === "merge") return "src/tokenizer/bpe.ts bpeMergeFrames";
+    if (ev.op === "specials") return "src/tokenizer/bpe.ts partitionSpecials";
+    if (ev.op === "decode") return "src/generate.ts Utf8TokenDecoder";
+    if (ev.op === "chatml") return "src/chat.ts applyChatTemplate";
+    return "src/tokenizer/bpe.ts encode";
   }
-  $("pipeline").innerHTML = PIPELINE.map((op) => {
-    const cls = !here.has(op) ? "absent" : op === ev.op ? "current" : reached.has(op) ? "done" : "";
-    return `<button type="button" data-op="${op}" class="${cls}">${op}</button>`;
-  }).join("");
+  if (scene === "sample") return "src/sample.ts sample";
+  if (scene === "q8") return "src/quant/q8_0.ts";
+  return "";
+}
+
+function renderPipeline(ev) {
+  const ops = pipelineOps();
+  const events = activeEvents();
+  const here = new Set(events.map((e) => e.op));
+  const reached = new Set();
+  for (const e of events) {
+    if (e.t <= ev.t) reached.add(e.op);
+  }
+  $("pipeline").innerHTML = ops
+    .map((op) => {
+      const cls = !here.has(op) ? "absent" : op === ev.op ? "current" : reached.has(op) ? "done" : "";
+      return `<button type="button" data-op="${op}" class="${cls}">${op}</button>`;
+    })
+    .join("");
 }
 
 function renderHeader(ev) {
+  const el = $("checksum");
+  if (scene === "tokenize") {
+    $("prompt").innerHTML = `text ${JSON.stringify(tokTrace.text)} ▸ [${tokTrace.ids.join(", ")}]`;
+    $("meta").textContent = `${ev.op} · ${index + 1}/${tokTrace.events.length}`;
+    if (tokTrace.expectedIds) {
+      if (tokTrace.match) {
+        el.className = "checksum ok";
+        el.textContent = `fixture ids match  ${JSON.stringify(tokTrace.ids)}`;
+      } else {
+        el.className = "checksum bad";
+        el.textContent = `fixture ids drift  got ${JSON.stringify(tokTrace.ids)} want ${JSON.stringify(tokTrace.expectedIds)}`;
+      }
+    } else {
+      el.className = "checksum custom";
+      el.textContent = $("tok-chatml").checked ? "ChatML overlay" : "custom string  (trimmed vocab)";
+    }
+    return;
+  }
+  if (scene === "sample") {
+    $("prompt").innerHTML = `sample temp ${sampleTrace.temp}  top-k ${sampleTrace.topK}  seed ${sampleTrace.seed} ▸ t${sampleTrace.sampledId}`;
+    $("meta").textContent = `${ev.op} · ${index + 1}/${sampleTrace.events.length}`;
+    const logits = lmHeadLogits();
+    const diff = logits ? maxAbs(logits, trace.goldenLogits) : Infinity;
+    if (sampleTrace.temp === 0 && isGoldenTokens()) {
+      el.className = diff <= 1e-5 ? "checksum ok" : "checksum bad";
+      el.textContent =
+        diff <= 1e-5
+          ? `GOLDEN_LOGITS match  greedy t${sampleTrace.greedyId}  L∞ ${diff === 0 ? "0" : diff.toExponential(2)}`
+          : `GOLDEN_LOGITS drift  L∞ ${diff.toExponential(2)}`;
+    } else if (sampleTrace.temp === 0) {
+      el.className = "checksum custom";
+      el.textContent = `temp 0 greedy t${sampleTrace.greedyId}`;
+    } else {
+      el.className = "checksum custom";
+      el.textContent = `u = ${(sampleTrace.u ?? 0).toFixed(10)}  sampled t${sampleTrace.sampledId}  greedy t${sampleTrace.greedyId}`;
+    }
+    return;
+  }
+  if (scene === "q8") {
+    $("prompt").innerHTML = `Q8_0  32 int8 + f16 scale = 34 bytes`;
+    $("meta").textContent = `${ev.op} · ${index + 1}/${q8Trace.events.length}`;
+    const drift = maxAbs(
+      q8Trace.fixtureY,
+      Array.from({ length: 32 }, (_, i) => i - 16),
+    );
+    el.className = drift === 0 ? "checksum ok" : "checksum bad";
+    el.textContent = drift === 0 ? "fixture dequant L∞ 0  qs[i]·1" : `fixture dequant drift L∞ ${drift}`;
+    return;
+  }
+
   const toks = trace.tokens.map((id, i) => {
     const cls = i === ev.pos ? "tok current" : "tok";
     return `<span class="${cls}">t${id}</span>`;
@@ -585,7 +950,6 @@ function renderHeader(ev) {
 
   const logits = lmHeadLogits();
   const diff = logits ? maxAbs(logits, trace.goldenLogits) : Infinity;
-  const el = $("checksum");
   if (!isGoldenTokens()) {
     el.className = "checksum custom";
     el.textContent = `custom tokens  L∞ vs golden ${Number.isFinite(diff) ? diff.toExponential(2) : "—"}`;
@@ -599,6 +963,12 @@ function renderHeader(ev) {
 }
 
 function renderFooter(ev) {
+  if (scene !== "decode") {
+    $("tokens").innerHTML = scene === "tokenize" ? `UTF-8  ${tokTrace.ids.length} ids` : scene === "sample" ? `sample  t${sampleTrace.sampledId}` : "Q8_0 block";
+    $("kv").innerHTML = "";
+    drawSpark();
+    return;
+  }
   $("tokens").innerHTML = `TOKENS ${trace.tokens.map((id, i) => (i === ev.pos ? `<strong>t${id}</strong>` : `t${id}`)).join("  ")}`;
   const nCtx = trace.config.contextLength;
   let slots = "";
@@ -618,8 +988,9 @@ function render() {
   renderNumbers(ev);
   drawStage(ev);
   renderFooter(ev);
+  const events = activeEvents();
   $("back").disabled = index <= 0 && !into;
-  $("step").disabled = index >= trace.events.length - 1;
+  $("step").disabled = index >= events.length - 1;
   $("into").disabled = !canStepInto(ev) || intoDone(ev);
   $("out").disabled = !into;
   $("play").textContent = playing ? "Pause" : "Play";
@@ -628,18 +999,41 @@ function render() {
 function intoDone(ev) {
   if (into?.kind === "gemv" && ev.gemv) return into.row >= ev.gemv.rows - 1;
   if (into?.kind === "softmax") return into.frame >= 3;
+  if (into?.kind === "merge") return into.frame >= (ev.merge?.frames?.length ?? 1) - 1;
+  if (into?.kind === "dart") return into.frame >= (ev.dart?.length ?? 1) - 1;
+  if (into?.kind === "roundf") return into.j >= (ev.qs?.length ?? 1) - 1;
   return false;
 }
 
 function go(i) {
   into = null;
-  index = Math.max(0, Math.min(trace.events.length - 1, i));
-  if (index === trace.events.length - 1 && playing) stopPlay();
+  const events = activeEvents();
+  index = Math.max(0, Math.min(events.length - 1, i));
+  if (index === events.length - 1 && playing) stopPlay();
   render();
 }
 
 function stepInto() {
   const ev = eventAt();
+  if (scene === "tokenize" && ev?.op === "merge" && ev.merge) {
+    const n = ev.merge.frames.length;
+    if (!into || into.kind !== "merge") into = { kind: "merge", frame: 0 };
+    else if (into.frame < n - 1) into = { kind: "merge", frame: into.frame + 1 };
+    render();
+    return;
+  }
+  if (scene === "sample" && ev?.op === "dart" && ev.dart) {
+    if (!into || into.kind !== "dart") into = { kind: "dart", frame: 0 };
+    else if (into.frame < ev.dart.length - 1) into = { kind: "dart", frame: into.frame + 1 };
+    render();
+    return;
+  }
+  if (scene === "q8" && ev?.op === "roundf" && ev.qs) {
+    if (!into || into.kind !== "roundf") into = { kind: "roundf", j: 0 };
+    else if (into.j < ev.qs.length - 1) into = { kind: "roundf", j: into.j + 1 };
+    render();
+    return;
+  }
   if (ev?.gemv) {
     if (!into || into.kind !== "gemv") into = { kind: "gemv", row: 0 };
     else if (into.row < ev.gemv.rows - 1) into = { kind: "gemv", row: into.row + 1 };
@@ -669,6 +1063,21 @@ function stepBack() {
     render();
     return;
   }
+  if (into?.kind === "merge" && into.frame > 0) {
+    into = { kind: "merge", frame: into.frame - 1 };
+    render();
+    return;
+  }
+  if (into?.kind === "dart" && into.frame > 0) {
+    into = { kind: "dart", frame: into.frame - 1 };
+    render();
+    return;
+  }
+  if (into?.kind === "roundf" && into.j > 0) {
+    into = { kind: "roundf", j: into.j - 1 };
+    render();
+    return;
+  }
   if (into) {
     into = null;
     render();
@@ -685,12 +1094,13 @@ function stopPlay() {
 }
 
 function startPlay() {
-  if (index >= trace.events.length - 1) go(startIndex());
+  const events = activeEvents();
+  if (index >= events.length - 1) go(startIndex());
   playing = true;
   $("play").textContent = "Pause";
   const hz = Number($("hz").value) || 4;
   timer = setInterval(() => {
-    if (index >= trace.events.length - 1) {
+    if (index >= activeEvents().length - 1) {
       stopPlay();
       render();
       return;
@@ -701,18 +1111,21 @@ function startPlay() {
 
 function jumpToOp(op) {
   const ev = eventAt();
-  const same = trace.events.findIndex((e) => e.pos === ev.pos && e.op === op);
-  if (same >= 0) {
-    go(same);
-    return;
+  const events = activeEvents();
+  if (scene === "decode") {
+    const same = events.findIndex((e) => e.pos === ev.pos && e.op === op);
+    if (same >= 0) {
+      go(same);
+      return;
+    }
   }
-  const later = trace.events.findIndex((e, i) => i > index && e.op === op);
+  const later = events.findIndex((e, i) => i > index && e.op === op);
   if (later >= 0) {
     go(later);
     return;
   }
   for (let i = index; i >= 0; i--) {
-    if (trace.events[i].op === op) {
+    if (events[i].op === op) {
       go(i);
       return;
     }
@@ -733,6 +1146,34 @@ function fillTokenSelects(t0, t1) {
   canned.value = [...canned.options].some((o) => o.value === key) ? key : "";
 }
 
+function fillFixtures() {
+  const extra = [{ text: "t3", ids: null }];
+  const cases = [...TOKENIZE_FIXTURES, ...extra];
+  $("tok-fixture").innerHTML = cases
+    .map((c, i) => {
+      const raw = c.text === "" ? "(empty)" : JSON.stringify(c.text);
+      const label = raw.length > 42 ? `${raw.slice(0, 41)}…` : raw;
+      return `<option value="${i}">${label.replaceAll("<", "&lt;")}</option>`;
+    })
+    .join("");
+  $("tok-fixture").dataset.extra = "1";
+  window.__tokCases = cases;
+  $("tok-fixture").value = String(cases.findIndex((c) => c.text === "Hello"));
+}
+
+function rerunSample() {
+  const logits = lmHeadLogits();
+  if (!logits) return;
+  sampleTrace = runSampleTrace(logits, sampleOpts());
+}
+
+function rerunTokenize() {
+  const text = $("tok-text").value;
+  tokTrace = runTokenizeTrace(text, {
+    chatml: { enabled: $("tok-chatml").checked, enableThinking: $("tok-think").checked },
+  });
+}
+
 function rerun() {
   stopPlay();
   into = null;
@@ -740,6 +1181,9 @@ function rerun() {
   const t1 = Number($("tok1").value);
   try {
     trace = runTinyTrace([t0, t1], { gemv: true });
+    rerunSample();
+    if (!q8Trace) q8Trace = runQ8Trace();
+    rerunTokenize();
   } catch (err) {
     const el = $("error");
     el.hidden = false;
@@ -752,8 +1196,31 @@ function rerun() {
   render();
 }
 
+function showSceneEdits() {
+  $("decode-edit").hidden = scene !== "decode" && scene !== "sample";
+  $("tokenize-edit").hidden = scene !== "tokenize";
+  $("sample-edit").hidden = scene !== "sample";
+  for (const btn of $("scenes").querySelectorAll("button")) {
+    btn.classList.toggle("current", btn.dataset.scene === scene);
+  }
+}
+
+function setScene(next) {
+  stopPlay();
+  into = null;
+  scene = next;
+  showSceneEdits();
+  if (scene === "sample") rerunSample();
+  if (scene === "tokenize") rerunTokenize();
+  if (scene === "q8" && !q8Trace) q8Trace = runQ8Trace();
+  index = startIndex();
+  render();
+}
+
 function main() {
   fillTokenSelects(3, 7);
+  fillFixtures();
+  showSceneEdits();
   $("reset").addEventListener("click", () => {
     stopPlay();
     go(startIndex());
@@ -777,6 +1244,10 @@ function main() {
     const btn = e.target.closest("button[data-op]");
     if (btn) jumpToOp(btn.dataset.op);
   });
+  $("scenes").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-scene]");
+    if (btn) setScene(btn.dataset.scene);
+  });
   $("canned").addEventListener("change", () => {
     const [a, b] = $("canned").value.split(",").map(Number);
     if (!Number.isInteger(a) || !Number.isInteger(b)) return;
@@ -785,7 +1256,67 @@ function main() {
   });
   $("tok0").addEventListener("change", rerun);
   $("tok1").addEventListener("change", rerun);
+  $("tok-fixture").addEventListener("change", () => {
+    const c = window.__tokCases[Number($("tok-fixture").value)];
+    if (!c) return;
+    $("tok-text").value = c.text;
+    $("tok-chatml").checked = false;
+    rerunTokenize();
+    if (scene === "tokenize") {
+      index = 0;
+      into = null;
+      render();
+    }
+  });
+  $("tok-text").addEventListener("change", () => {
+    rerunTokenize();
+    if (scene === "tokenize") {
+      index = 0;
+      into = null;
+      render();
+    }
+  });
+  $("tok-text").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("tok-text").dispatchEvent(new Event("change"));
+    }
+  });
+  $("tok-chatml").addEventListener("change", () => {
+    rerunTokenize();
+    if (scene === "tokenize") {
+      index = 0;
+      into = null;
+      render();
+    }
+  });
+  $("tok-think").addEventListener("change", () => {
+    rerunTokenize();
+    if (scene === "tokenize") {
+      index = 0;
+      into = null;
+      render();
+    }
+  });
+  const resyncSample = () => {
+    rerunSample();
+    if (scene === "sample") {
+      index = 0;
+      into = null;
+      render();
+    }
+  };
+  $("temp").addEventListener("input", () => {
+    $("temp-val").textContent = String(Number($("temp").value) / 10);
+    resyncSample();
+  });
+  $("topk").addEventListener("input", () => {
+    $("topk-val").textContent = $("topk").value;
+    resyncSample();
+  });
+  $("seed").addEventListener("change", resyncSample);
   window.addEventListener("keydown", (e) => {
+    if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
     if (e.key === "ArrowRight" || e.key === "n") {
       e.preventDefault();
       go(index + 1);

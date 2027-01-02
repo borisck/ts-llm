@@ -44,7 +44,7 @@ export function dequantRowQ8_0(src: Uint8Array, n: number, out: Float32Array): v
 }
 
 /** C `roundf`: nearest, halfway away from zero. JS `Math.round` is halfway toward +∞. */
-function roundf(x: number): number {
+export function roundf(x: number): number {
   return Math.sign(x) * Math.round(Math.abs(x));
 }
 
