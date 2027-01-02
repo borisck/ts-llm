@@ -319,8 +319,8 @@ This mode answers “is this the real model?” It is not how anyone learns GQA.
 
 Same discipline as PLAN.md: exit criterion before the next phase. Engine identity tests stay green throughout.
 
-- [ ] V0 — trace sibling
-- [ ] V1 — recorded tiny-net page
+- [x] V0 — trace sibling
+- [x] V1 — recorded tiny-net page
 - [ ] V2 — live in-tab tiny net
 - [ ] V3 — tokenizer + sample + Q8 scenes
 - [ ] V4 — identity-trap toggles
@@ -328,18 +328,18 @@ Same discipline as PLAN.md: exit criterion before the next phase. Engine identit
 
 ### V0 — trace sibling
 
-- [ ] `src/model/qwen3-trace.ts`: `forwardTraced` + `TraceSink`.
-- [ ] Emit one event per op in §3, with full `Float32Array` copies of tiny scratch buffers (they are tiny).
-- [ ] Test: `forwardTraced` logits match `GOLDEN_LOGITS` and match `forward()` on the same weights (L∞ = 0).
-- [ ] Test: event `op` sequence is a frozen list (regression if someone reorders the graph).
+- [x] `src/model/qwen3-trace.ts`: `forwardTraced` + `TraceSink`.
+- [x] Emit one event per op in §3, with full `Float32Array` copies of tiny scratch buffers (they are tiny).
+- [x] Test: `forwardTraced` logits match `GOLDEN_LOGITS` and match `forward()` on the same weights (L∞ = 0).
+- [x] Test: event `op` sequence is a frozen list (regression if someone reorders the graph).
 
 Exit: `npm test` includes a trace test; no HTML yet.
 
 ### V1 — recorded tiny-net page
 
-- [ ] `src/viz/record.ts` (Node): run tokens `[3, 7]`, write `viz/trace-tiny.json`.
-- [ ] `viz/index.html` + `viz/app.js` (vanilla, **zero npm deps**): load the JSON, pipeline + heatmap + step/play.
-- [ ] Serve with anything static (`python -m http.server` or a 20-line Node handler). Do not add a bundler until V2 needs one.
+- [x] `src/viz/record.ts` (Node): run tokens `[3, 7]`, write `viz/trace-tiny.json`.
+- [x] `viz/index.html` + `viz/app.js` (vanilla, **zero npm deps**): load the JSON, pipeline + heatmap + step/play.
+- [x] Serve with anything static (`python -m http.server` or a 20-line Node handler). Do not add a bundler until V2 needs one.
 
 Exit: open the HTML, step from embed to sample on `pos = 1`, see 16 logit bars, checksum matches `GOLDEN_LOGITS`.
 

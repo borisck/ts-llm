@@ -9,40 +9,13 @@ import { GgmlType } from "../src/gguf/types.ts";
 import { generate, load } from "../src/index.ts";
 import type { GemvMatrix, MathBackend } from "../src/math/backend.ts";
 import { gemv, naiveBackend, rmsNorm, ropeNeoX } from "../src/math/naive.ts";
-import { qwen3ConfigFromGguf, type Qwen3Config } from "../src/model/config.ts";
+import { qwen3ConfigFromGguf } from "../src/model/config.ts";
 import { createKvCache, kvBytesPerToken, kvOffset } from "../src/model/kv-cache.ts";
 import { createQwen3Model, forward, prefill } from "../src/model/qwen3.ts";
 import { allocQwen3Weights, loadQwen3Weights, qDim, kvDim, validateQwen3Weights } from "../src/model/weights.ts";
 import { argmax, topK } from "../src/sample.ts";
+import { GOLDEN_LOGITS, tinyConfig, tinyFill } from "../src/viz/tiny.ts";
 import { encodeGguf } from "./helpers/gguf-encode.ts";
-
-/** Phase 5 tiny net: Qwen3-shaped, not a real GGUF. */
-function tinyConfig(overrides: Partial<Qwen3Config> = {}): Qwen3Config {
-  return {
-    architecture: "qwen3",
-    name: "tiny-qwen3",
-    contextLength: 8,
-    embeddingLength: 32,
-    blockCount: 1,
-    feedForwardLength: 64,
-    headCount: 2,
-    headCountKv: 1,
-    keyLength: 8,
-    valueLength: 8,
-    ropeFreqBase: 10_000,
-    rmsNormEps: 1e-6,
-    vocabSize: 16,
-    ...overrides,
-  };
-}
-
-/** Norms near 1 (as in trained GGUFs); matrices small enough not to saturate. */
-function tinyFill(i: number, name: string): number {
-  if (name.includes("norm")) {
-    return Math.fround(1 + 0.25 * Math.sin(i + 1));
-  }
-  return Math.fround(0.2 * Math.sin(i + 1));
-}
 
 function close(a: number, b: number, eps = 1e-5): void {
   assert.ok(Math.abs(a - b) <= eps, `${a} vs ${b} (eps ${eps})`);
@@ -100,15 +73,6 @@ function logitsAfter(tokens: number[], backend: MathBackend = naiveBackend): Flo
   }
   return Float32Array.from(out);
 }
-
-// Two-token decode of [3, 7]. QK-Norm and RoPE are invisible at seq_len=1
-// (softmax of one score is 1, output is V), so the fixture is the 2nd step.
-const GOLDEN_LOGITS = Float32Array.from([
-  -0.2643255889415741, -0.4537205696105957, -0.492683082818985, -0.3682948648929596,
-  -0.12179724127054214, 0.16508261859416962, 0.397228866815567, 0.49767249822616577,
-  0.4331112205982208, 0.22495052218437195, -0.057793278247117996, -0.3213755190372467,
-  -0.4784046411514282, -0.47681716084480286, -0.31713932752609253, -0.052312955260276794,
-]);
 
 test("tiny net: weight and cache shapes, GQA, tied head", () => {
   const config = tinyConfig();

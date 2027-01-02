@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ts-llm tiny net</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">ts-llm</div>
+      <div id="prompt" class="prompt"></div>
+      <div id="meta" class="meta"></div>
+      <div id="checksum" class="checksum">loading…</div>
+      <div class="controls">
+        <button type="button" id="reset">Reset</button>
+        <button type="button" id="back">Step back</button>
+        <button type="button" id="step">Step</button>
+        <button type="button" id="play">Play</button>
+        <label class="speed">speed <input id="hz" type="range" min="1" max="12" value="4" /> <span id="hz-val">4 Hz</span></label>
+      </div>
+    </header>
+    <main>
+      <nav id="pipeline" aria-label="pipeline"></nav>
+      <section id="stage">
+        <canvas id="canvas" width="720" height="420"></canvas>
+      </section>
+      <aside id="numbers"></aside>
+    </main>
+    <footer>
+      <div id="tokens" class="tokens"></div>
+      <div id="kv" class="kv"></div>
+      <canvas id="spark" width="720" height="48"></canvas>
+    </footer>
+    <p id="error" hidden></p>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

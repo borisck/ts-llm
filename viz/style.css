@@ -1,0 +1,275 @@
+:root {
+  --bg: #0e1116;
+  --panel: #161b22;
+  --line: #2a313c;
+  --text: #d7dbe3;
+  --muted: #8b939e;
+  --accent: #e0b040;
+  --ok: #3dcc8a;
+  --bad: #e07070;
+  --neg: #6b9fff;
+  --pos: #e07070;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 ui-sans-serif, system-ui, sans-serif;
+}
+
+body {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  min-height: 100%;
+}
+
+header,
+footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  align-items: center;
+  padding: 0.65rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+footer {
+  border-bottom: 0;
+  border-top: 1px solid var(--line);
+}
+
+.brand {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.prompt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.tok {
+  display: inline-block;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  margin-right: 0.2rem;
+}
+
+.tok.current {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tok.next {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.meta,
+.speed {
+  color: var(--muted);
+}
+
+.checksum.ok {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.checksum.bad {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.6rem;
+  align-items: center;
+  margin-left: auto;
+}
+
+button {
+  background: #212833;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.28rem 0.65rem;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+input[type="range"] {
+  vertical-align: middle;
+}
+
+main {
+  display: grid;
+  grid-template-columns: 11.5rem minmax(0, 1fr) 18rem;
+  min-height: 0;
+}
+
+#pipeline {
+  overflow: auto;
+  border-right: 1px solid var(--line);
+  padding: 0.4rem 0;
+}
+
+#pipeline button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  border-left: 3px solid transparent;
+  padding: 0.28rem 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+#pipeline button.done {
+  color: var(--muted);
+}
+
+#pipeline button.current {
+  border-left-color: var(--accent);
+  color: var(--accent);
+  background: #221c10;
+}
+
+#pipeline button.absent {
+  opacity: 0.35;
+}
+
+#stage {
+  min-width: 0;
+  padding: 0.75rem;
+}
+
+#canvas,
+#spark {
+  width: 100%;
+  background: #0b0d11;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+#canvas {
+  height: 420px;
+}
+
+#spark {
+  max-width: 28rem;
+  height: 48px;
+}
+
+#numbers {
+  overflow: auto;
+  border-left: 1px solid var(--line);
+  padding: 0.75rem 0.9rem 1.5rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+#numbers h2 {
+  margin: 0 0 0.35rem;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+#numbers .note {
+  color: var(--muted);
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  margin: 0 0 0.75rem;
+}
+
+#numbers dl {
+  display: grid;
+  grid-template-columns: 5.5rem 1fr;
+  gap: 0.2rem 0.5rem;
+  margin: 0 0 0.9rem;
+}
+
+#numbers dt {
+  color: var(--muted);
+}
+
+#numbers table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 0.5rem;
+}
+
+#numbers th,
+#numbers td {
+  text-align: right;
+  padding: 0.12rem 0.3rem;
+  border-bottom: 1px solid var(--line);
+}
+
+#numbers th:first-child,
+#numbers td:first-child {
+  text-align: left;
+}
+
+#numbers tr.winner td {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.tokens,
+.kv {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.slot {
+  display: inline-block;
+  width: 1.1rem;
+  height: 0.7rem;
+  margin-right: 2px;
+  background: #2a313c;
+  vertical-align: middle;
+}
+
+.slot.filled {
+  background: #5a6573;
+}
+
+.slot.here {
+  background: var(--accent);
+}
+
+#error {
+  margin: 1rem;
+  color: var(--bad);
+}
+
+@media (max-width: 900px) {
+  main {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr auto;
+  }
+
+  #pipeline,
+  #numbers {
+    border: 0;
+    max-height: 10rem;
+  }
+}
