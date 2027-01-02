@@ -2,7 +2,7 @@ import { attentionScale, type MathBackend } from "../math/backend.ts";
 import { naiveBackend } from "../math/naive.ts";
 import type { Qwen3Config } from "./config.ts";
 import { createKvCache, kvOffset, writeKv, type KvCache } from "./kv-cache.ts";
-import { qDim, kvDim, validateQwen3Weights, type Qwen3Weights } from "./weights.ts";
+import { copyWeightRow, qDim, kvDim, validateQwen3Weights, type Qwen3Weights } from "./weights.ts";
 
 export type { KvCache, Qwen3Weights };
 
@@ -178,7 +178,7 @@ export function forward(
     throw new Error(`logits length ${logits.length} != vocab ${vocab}`);
   }
 
-  scratch.x.set(weights.tokenEmbd.subarray(token * nEmbd, token * nEmbd + nEmbd));
+  copyWeightRow(weights.tokenEmbd, token, nEmbd, scratch.x);
 
   const lastLayer = opts?.stopAfterLayer ?? config.blockCount - 1;
   for (let layer = 0; layer < config.blockCount; layer++) {

@@ -1,4 +1,4 @@
-import { attentionScale, type MathBackend } from "./backend.ts";
+import { attentionScale, isQ8Matrix, type MathBackend } from "./backend.ts";
 
 export { attentionScale };
 
@@ -105,9 +105,17 @@ export function ropeNeoX(
 }
 
 export const naiveBackend: MathBackend = {
-  gemv,
+  gemv(A, rows, cols, x, y) {
+    if (isQ8Matrix(A)) {
+      throw new Error("naive f32 gemv cannot read Q8_0 weights; use --backend q8");
+    }
+    gemv(A, rows, cols, x, y);
+  },
   rmsNorm,
   siluInPlace,
   softmaxInPlace,
   ropeNeoX,
 };
+
+/** Dequant-at-load reference. Same object as `naiveBackend`. */
+export const naiveF32Backend: MathBackend = naiveBackend;

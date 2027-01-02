@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { parseGgufBytes } from "../src/gguf/reader.ts";
 import { GgmlType } from "../src/gguf/types.ts";
 import { generate, load } from "../src/index.ts";
-import type { MathBackend } from "../src/math/backend.ts";
+import type { GemvMatrix, MathBackend } from "../src/math/backend.ts";
 import { gemv, naiveBackend, rmsNorm, ropeNeoX } from "../src/math/naive.ts";
 import { qwen3ConfigFromGguf, type Qwen3Config } from "../src/model/config.ts";
 import { createKvCache, kvBytesPerToken, kvOffset } from "../src/model/kv-cache.ts";
@@ -126,6 +126,9 @@ test("tiny net: weight and cache shapes, GQA, tied head", () => {
   assert.equal(layer.qNorm.length, config.keyLength);
   assert.equal(layer.kNorm.length, config.keyLength);
   assert.notEqual(layer.qNorm.length, config.embeddingLength);
+  assert.ok(layer.wq instanceof Float32Array);
+  assert.ok(layer.wk instanceof Float32Array);
+  assert.ok(layer.wo instanceof Float32Array);
   assert.equal(layer.wq.length, 16 * 32);
   assert.equal(layer.wk.length, 8 * 32);
   assert.equal(layer.wo.length, 32 * 16);
@@ -152,6 +155,8 @@ test("tiny net: residual add is x + attn_out + ffn_out", () => {
   const config = tinyConfig();
   const weights = allocQwen3Weights(config, tinyFill);
   const layer = weights.layers[0]!;
+  assert.ok(layer.wo instanceof Float32Array);
+  assert.ok(layer.ffnDown instanceof Float32Array);
   layer.wo.fill(0);
   layer.ffnDown.fill(0);
 
@@ -160,6 +165,8 @@ test("tiny net: residual add is x + attn_out + ffn_out", () => {
   const logits = forward(model, 5, 0, cache);
 
   const nEmbd = config.embeddingLength;
+  assert.ok(weights.tokenEmbd instanceof Float32Array);
+  assert.ok(weights.output instanceof Float32Array);
   const embed = weights.tokenEmbd.subarray(5 * nEmbd, 6 * nEmbd);
   const hidden = new Float32Array(nEmbd);
   rmsNorm(embed, weights.outputNorm, config.rmsNormEps, hidden);
@@ -219,7 +226,10 @@ test("tiny net: NeoX RoPE at pos=1 is not interleaved", () => {
   assert.ok(maxAbsDiff(neo, inter) > 0.1);
 });
 
-function f32Payload(data: Float32Array): Uint8Array {
+function f32Payload(data: GemvMatrix): Uint8Array {
+  if (!(data instanceof Float32Array)) {
+    throw new Error("tiny GGUF helper expects f32 weights");
+  }
   return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
 }
 
@@ -301,6 +311,12 @@ test("load() from a tiny GGUF file, stop-after-layer changes logits", () => {
     );
     closeArr(full, GOLDEN_LOGITS);
     assert.ok(maxAbsDiff(skipped, GOLDEN_LOGITS) > 1e-4, "skipping all layers should move logits");
+
+    const q8 = load(file, { nCtx: 8, backend: "q8" });
+    const q8Logits = Float32Array.from(
+      prefill(q8.model, [3, 7], createKvCache(q8.config, q8.nCtx)),
+    );
+    closeArr(q8Logits, GOLDEN_LOGITS);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

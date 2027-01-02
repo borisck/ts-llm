@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { openGguf, requireTensor, readTensorSlice } from "../src/gguf/reader.ts";
 import { GgmlType } from "../src/gguf/types.ts";
 import { dequantTensor } from "../src/quant/dequant.ts";
-import { dequantF16, f16ToF32 } from "../src/quant/f16.ts";
+import { dequantF16, f16ToF32, f32ToF16 } from "../src/quant/f16.ts";
 import { copyF32 } from "../src/quant/f32.ts";
 import { BLOCK_Q8_0_BYTES, QK8_0, dequantRowQ8_0, q8_0RowBytes } from "../src/quant/q8_0.ts";
 
@@ -58,6 +58,20 @@ test("f16ToF32 known IEEE half values", () => {
   assert.equal(f16ToF32(0x0400), 2 ** -14);
   assert.equal(f16ToF32(0x0001), 2 ** -24);
   assert.equal(f16ToF32(0x7bff), 65504);
+});
+
+test("f32ToF16 known values", () => {
+  assert.equal(f32ToF16(0), 0x0000);
+  assert.equal(f32ToF16(-0), 0x8000);
+  assert.equal(f32ToF16(1), 0x3c00);
+  assert.equal(f32ToF16(2), 0x4000);
+  assert.equal(f32ToF16(0.5), 0x3800);
+  assert.equal(f32ToF16(1.5), 0x3e00);
+  assert.equal(f32ToF16(-1), 0xbc00);
+  assert.equal(f32ToF16(Infinity), 0x7c00);
+  assert.equal(f32ToF16(-Infinity), 0xfc00);
+  assert.equal(f32ToF16(65504), 0x7bff);
+  assert.equal(f32ToF16(1e-8), 0x0000);
 });
 
 test("dequantRowQ8_0 is qs[i] * d per ggml block_q8_0", () => {

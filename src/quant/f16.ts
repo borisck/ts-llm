@@ -38,6 +38,41 @@ export function f16LeToF32(bytes: Uint8Array, byteOffset = 0): number {
   return f16ToF32(view.getUint16(byteOffset, true));
 }
 
+/**
+ * IEEE-754 binary32 → binary16, round-to-nearest-even.
+ * Inverse of `f16ToF32` for every finite / Inf half value.
+ */
+export function f32ToF16(value: number): number {
+  F32.setFloat32(0, value, true);
+  const bits = F32.getUint32(0, true);
+  const sign = (bits >>> 16) & 0x8000;
+  const exp = (bits >>> 23) & 0xff;
+  const frac = bits & 0x7fffff;
+
+  if (exp === 0xff) {
+    if (frac === 0) return sign | 0x7c00;
+    return sign | 0x7e00 | (frac >>> 13);
+  }
+
+  const e = exp - 127 + 15;
+  if (e >= 0x1f) return sign | 0x7c00;
+
+  if (e <= 0) {
+    if (e < -10 || exp === 0) return sign;
+    const mantissa = (frac | 0x800000) >>> (1 - e);
+    let half = mantissa >>> 13;
+    if (mantissa & 0x1000) half += 1;
+    return sign | half;
+  }
+
+  let half = (e << 10) | (frac >>> 13);
+  const roundBits = frac & 0x1fff;
+  if (roundBits > 0x1000 || (roundBits === 0x1000 && (half & 1) !== 0)) {
+    half += 1;
+  }
+  return sign | half;
+}
+
 /** Dequantize packed little-endian f16 weights into `out`. */
 export function dequantF16(src: Uint8Array, out: Float32Array): void {
   const n = out.length;

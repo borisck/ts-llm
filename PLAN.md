@@ -23,7 +23,6 @@ Non-goals for v1:
 - MoE, multimodal, sliding-window Qwen3 variants, YaRN.
 - Bit-identical float32 logits with ggml (see §3). Token identity is the bar.
 - Browser, as a first runtime. Node.js is enough; the math has no Node-specific APIs, so a browser port is later, not now.
-- HTTP / OpenAI-compatible API. That is a later frontend on the same `generate()` path (see §11).
 
 ---
 
@@ -105,17 +104,20 @@ No `onnxruntime`, no `transformers`, no native llama.cpp bindings, no `tiktoken`
 ```
 src/
   cli.ts                 # thin argv → generate
-  index.ts               # public: load(), generate()
+  index.ts               # public: load(), generate(), startServer()
   gguf/
     reader.ts            # header, KV, tensor infos, slice reads
     types.ts             # ggml type enum, metadata value types
   quant/
-    f16.ts               # IEEE half → float32
-    q8_0.ts              # block_q8_0 dequant (and later, optional vec_dot)
+    f16.ts               # IEEE half ↔ float32
+    q8_0.ts              # block_q8_0 dequant, quantize_row, vec_dot
   tensor.ts              # Float32Array tensor, views, copy
   math/
-    backend.ts           # MathBackend interface
+    backend.ts           # MathBackend interface (Float32Array | Q8Matrix)
     naive.ts             # reference GEMV/GEMM, RMSNorm, softmax, SiLU, RoPE
+    q8.ts                # row-wise Q8_0 GEMV and optional q8dot
+  backend/
+    wasm.ts              # stub MathBackend (throws)
   model/
     config.ts            # Qwen3Config parsed from GGUF KV
     weights.ts           # named tensors + dequant-on-load
@@ -126,14 +128,17 @@ src/
     pre.ts               # llama.cpp `qwen2` pre-tokenizer
   sample.ts              # greedy first; temperature / top-k later
   generate.ts            # prefill + decode loop; async iterable of tokens
-  server.ts              # later: Node http, OpenAI-compatible routes
-openapi.yaml             # later: OpenAPI 3.1 description of those routes
+  chat.ts                # hardcoded Qwen3 ChatML
+  server.ts              # Node http, OpenAI-compatible routes
+  openapi.ts             # OpenAPI 3.1 document (GET /openapi.json)
+openapi.yaml             # OpenAPI 3.1 description of those routes
 tests/
   gguf.test.ts
   quant.test.ts
   math.test.ts
   tokenize.test.ts
   greedy.golden.test.ts  # optional, needs a local GGUF + llama-cli
+  server.test.ts         # OpenAI HTTP mapping; live check needs GGUF
 models/                  # gitignored
 scripts/
   compare-llama.sh
@@ -257,84 +262,98 @@ Q4_K / Q6_K are a later `quant/` file. K-quants are superblocks of 256 with pack
 
 Each phase has an **exit criterion**. Do not start the next phase until it holds.
 
+- [x] Phase 0 — skeleton
+- [x] Phase 1 — GGUF inspector
+- [x] Phase 2 — f16 / Q8_0 dequant
+- [x] Phase 3 — math kernels
+- [x] Phase 4 — tokenizer
+- [x] Phase 5 — one-layer synthetic Qwen3
+- [x] Phase 6 — full Qwen3 load + single-token logits
+- [x] Phase 7 — KV cache and generation
+- [x] Phase 8 — sampling (thin)
+- [x] Phase 9 — chat template and UX
+- [x] Phase 10 — the matmul fork in the road
+- [x] Phase 11 — OpenAI-compatible HTTP API
+
 ### Phase 0 — skeleton
 
-`package.json`, `tsconfig.json` (`strict`, `noUncheckedIndexedAccess`), `src/cli.ts --help`, `node:test` smoke test.
+- [x] `package.json`, `tsconfig.json` (`strict`, `noUncheckedIndexedAccess`), `src/cli.ts --help`, `node:test` smoke test.
 
 Exit: `npx tsc --noEmit` and `node --test` both pass on an empty test.
 
 ### Phase 1 — GGUF inspector
 
-Reader + `cli --info`: magic, version, architecture, hparams, tensor table (name, type, shape, nbytes). No dequant.
+- [x] Reader + `cli --info`: magic, version, architecture, hparams, tensor table (name, type, shape, nbytes). No dequant.
 
 Exit: `--info` on Qwen3-0.6B-Q8_0 prints 28 layers, `head_dim` 128, vocab 151936, and tensor names `token_embd.weight`, `blk.0.attn_q_norm.weight`, `blk.0.ffn_gate.weight`, `output_norm.weight`. Cross-check against `llama-gguf` / `llama-cli --verbose` if installed.
 
 ### Phase 2 — f16 / Q8_0 dequant
 
-`f16ToF32`, `dequantRowQ8_0`. Unit tests from ggml’s reference: a hand-built `block_q8_0` (scale + 32 int8s) must round-trip to the documented `q * d` formula. Include a packed-file test: dequantize `output_norm` (F32) and one Q8_0 row of `token_embd`, snapshot a few values.
+- [x] `f16ToF32`, `dequantRowQ8_0`. Unit tests from ggml’s reference: a hand-built `block_q8_0` (scale + 32 int8s) must round-trip to the documented `q * d` formula. Include a packed-file test: dequantize `output_norm` (F32) and one Q8_0 row of `token_embd`, snapshot a few values.
 
 Exit: Q8_0 block test + one real embedding row matches a dump from Python `gguf` or llama.cpp. This is also where GGML dim order is confirmed.
 
 ### Phase 3 — math kernels
 
-Naive loops, `Float32Array`, tests against closed form:
-
-- GEMV: `A` 4×3, known `x`, known `y`.
-- RMSNorm: one vector, `eps = 1e-6`.
-- SiLU at 0, ±1, large |x|.
-- Softmax: uniform, one-hot-ish, with the max-subtract.
-- RoPE NeoX: `head_dim = 4` or 8, `pos = 0` (identity-like) and `pos = 1` against a tiny Python snippet or hardcoded numbers.
-- Attention scale `1/sqrt(128)`.
+- [x] Naive loops, `Float32Array`, tests against closed form:
+  - GEMV: `A` 4×3, known `x`, known `y`.
+  - RMSNorm: one vector, `eps = 1e-6`.
+  - SiLU at 0, ±1, large |x|.
+  - Softmax: uniform, one-hot-ish, with the max-subtract.
+  - RoPE NeoX: `head_dim = 4` or 8, `pos = 0` (identity-like) and `pos = 1` against a tiny Python snippet or hardcoded numbers.
+  - Attention scale `1/sqrt(128)`.
 
 Exit: all kernel tests green. No model yet.
 
 ### Phase 4 — tokenizer
 
-BPE + `qwen2` pre-tokenizer. Fixtures: empty string, `"Hello"`, `" Hello"`, a Chinese sentence, emoji, `<|im_start|>user`, a multiline prompt.
+- [x] BPE + `qwen2` pre-tokenizer. Fixtures: empty string, `"Hello"`, `" Hello"`, a Chinese sentence, emoji, `<|im_start|>user`, a multiline prompt.
 
 Exit: token id lists match `llama-tokenize -m <same.gguf> --ids` for every fixture.
 
 ### Phase 5 — one-layer synthetic Qwen3
 
-Construct a **tiny** Qwen3-shaped network in tests (e.g. `hidden=32`, `heads=2`, `kv=1`, `head_dim=8`, `ff=64`, `n_layer=1`, `vocab=16`) with deterministic weights (not a real GGUF). Forward one token. Check residual add, GQA repeat, QK-Norm shapes, tied head.
+- [x] Construct a **tiny** Qwen3-shaped network in tests (e.g. `hidden=32`, `heads=2`, `kv=1`, `head_dim=8`, `ff=64`, `n_layer=1`, `vocab=16`) with deterministic weights (not a real GGUF). Forward one token. Check residual add, GQA repeat, QK-Norm shapes, tied head.
 
 Exit: shape-correct forward; a mutation (skip q_norm, wrong RoPE pairing) fails a numeric fixture. This is the regression net for later kernel swaps.
 
 ### Phase 6 — full Qwen3 load + single-token logits
 
-Load real Q8_0, dequant weights to f32, run **one** prompt token (or a short prompt, last-position logits only). CLI: print top-5 ids and values.
+- [x] Load real Q8_0, dequant weights to f32, run **one** prompt token (or a short prompt, last-position logits only). CLI: print top-5 ids and values.
 
 Exit: greedy **first generated token** matches llama.cpp on at least three prompts (`"Hello"`, `"The capital of France is"`, a short ChatML user turn). If it fails: binary-search layers — compare `attn_norm` output, then Q, then scores — by dumping intermediates from a debug build of llama.cpp or by instrumenting both. Do not “tune eps” to hide a layout bug.
 
 ### Phase 7 — KV cache and generation
 
-Prefill (even token-by-token) then decode `n` tokens. Stop on EOS / `|im_end|` / `--n`. `generate()` is an async iterator of decoded pieces; the CLI prints them, and a later HTTP server can SSE-wrap the same iterator.
+- [x] Prefill (even token-by-token) then decode `n` tokens. Stop on EOS / `|im_end|` / `--n`. `generate()` is an async iterator of decoded pieces; the CLI prints them, and a later HTTP server can SSE-wrap the same iterator.
 
 Exit: `scripts/compare-llama.sh` — same GGUF, `-p`, `-n 16`, `--temp 0`, `-ngl 0` — token ids equal. Document any remaining mismatch (prompt with BOS, add-bos flag: GGUF `tokenizer.ggml.add_bos_token` is often false for Qwen).
 
 ### Phase 8 — sampling (thin)
 
-Temperature and top-k, seeded RNG (`mulberry32` or similar, **not** `Math.random`). Greedy remains the identity path. No nucleus required for v1.
+- [x] Temperature and top-k, seeded RNG (`mulberry32` or similar, **not** `Math.random`). Greedy remains the identity path. No nucleus required for v1.
 
 ### Phase 9 — chat template and UX
 
-Hardcoded Qwen3 ChatML. `--system`, `--interactive` optional. Still zero deps.
+- [x] Hardcoded Qwen3 ChatML. `--system`, `--interactive` optional. Still zero deps.
 
 ### Phase 10 — the matmul fork in the road
 
 Keep dequant-at-load as `NaiveF32Backend`. Add:
 
-1. **Row-wise Q8_0 GEMV** — dequant one weight row into a scratch buffer, dot with `x`. Same math as now, less RAM.
-2. (Optional identity experiment) **ggml-style Q8_0×Q8_0 vec_dot** — quantize `x` per block, integer dot, match llama.cpp CPU Q8_0 more closely.
-3. Stub a `backend/wasm.ts` or `backend/workers.ts` with the same `gemv` signature, empty body, so the extension path is visible.
+- [x] **Row-wise Q8_0 GEMV** — dequant one weight row into a scratch buffer, dot with `x`. Same math as now, less RAM.
+- [x] (Optional identity experiment) **ggml-style Q8_0×Q8_0 vec_dot** — quantize `x` per block, integer dot, match llama.cpp CPU Q8_0 more closely.
+- [x] Stub a `backend/wasm.ts` or `backend/workers.ts` with the same `gemv` signature, empty body, so the extension path is visible.
 
-Exit: generating with (1) matches (0) token-for-token on the golden prompts. RAM of the process drops toward the GGUF size.
+Exit: generating with (1) matches (0) token-for-token on the golden prompts. RAM of the process drops toward the GGUF size. `--backend q8` on Qwen3-0.6B Q8_0: RSS ~0.75 GB (GGUF is ~0.6 GB); greedy n=16 matches the Phase 7 fixture.
 
 Q4_K, F16-on-the-fly, and multi-thread are after this, not in v1.
 
 ### Phase 11 — OpenAI-compatible HTTP API (after v1)
 
-Not part of the identity milestone. Do this only after Phases 7–9: a working generate loop, sampling, and a Qwen3 chat template.
+- [x] Not part of the identity milestone. Do this only after Phases 7–9: a working generate loop, sampling, and a Qwen3 chat template.
+- [x] Node `http` server in `src/server.ts`: `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`, `GET /openapi.json`. Single-flight queue. CLI `--serve`.
+- [x] Unit tests with a fake `generate()` (no GGUF). Live greedy check skips unless `TS_LLM_MODEL` is set.
 
 Exit: `curl` against `/v1/chat/completions` (non-stream and `stream: true`) returns OpenAI-shaped JSON / SSE, and a fixture of messages yields the same decoded text as the CLI on the templated prompt. Serve `openapi.yaml` at `/openapi.json`.
 

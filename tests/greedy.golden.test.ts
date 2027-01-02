@@ -63,3 +63,31 @@ test("greedy n=16 matches llama.cpp on Hello, my name is", { skip, timeout: 600_
   assert.deepEqual(ids, fixture16.ids);
   assert.equal(text, fixture16.text);
 });
+
+test("q8 GEMV greedy tokens match the f32 / llama.cpp fixtures", { skip, timeout: 900_000 }, async () => {
+  assert.ok(modelPath);
+  const loaded = load(modelPath, { nCtx: 64, backend: "q8" });
+  assert.equal(loaded.model.weights.tokenEmbd instanceof Float32Array, false);
+
+  for (const { prompt, prompt_ids, first, piece } of fixture.cases) {
+    const { tokens, logits } = logitsForPrompt(loaded, prompt);
+    const got = argmax(logits);
+    const gotPiece = loaded.tokenizer.decode([got]);
+    assert.deepEqual(tokens, prompt_ids, `tokenize ${JSON.stringify(prompt)}`);
+    assert.equal(
+      got,
+      first,
+      `q8 prompt ${JSON.stringify(prompt)}: got ${got} ${JSON.stringify(gotPiece)}, want ${first} ${JSON.stringify(piece)}`,
+    );
+    assert.equal(gotPiece, piece);
+  }
+
+  const ids: number[] = [];
+  let text = "";
+  for await (const t of generate(loaded, fixture16.prompt, { n: fixture16.n })) {
+    ids.push(t.id);
+    text += t.piece;
+  }
+  assert.deepEqual(ids, fixture16.ids);
+  assert.equal(text, fixture16.text);
+});

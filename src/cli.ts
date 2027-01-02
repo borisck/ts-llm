@@ -12,8 +12,13 @@ import { openGguf } from "./gguf/reader.ts";
 import {
   generate,
   DEFAULT_N_CTX,
+  engineFromLoaded,
+  isBackendName,
   load,
   logitsForPrompt,
+  modelId,
+  startServer,
+  type BackendName,
   type LoadedModel,
 } from "./index.ts";
 import { argmax, logitsDigest, topK } from "./sample.ts";
@@ -27,13 +32,16 @@ Usage:
   ts-llm --model <path> --prompt <text> [options]
   ts-llm --model <path> --prompt <text> --system <text> [options]
   ts-llm --model <path> --interactive [--system <text>] [--prompt <text>] [options]
+  ts-llm --model <path> --serve [--host <addr>] [--port <int>] [options]
 
-Load dequantizes Q8_0 weights to f32 (~2.4 GB for Qwen3-0.6B). Run with
+Default load dequantizes Q8_0 weights to f32 (~2.4 GB for Qwen3-0.6B). Run with
   node --max-old-space-size=8192
 or npm run cli -- ...
+--backend q8 keeps packed Q8_0 (~0.6 GB) and dequants one row per GEMV.
 
 --prompt alone is raw bytes (no chat template), for greedy identity vs llama.cpp.
 --system and --interactive wrap turns in hardcoded Qwen3 ChatML.
+--serve is an OpenAI-compatible HTTP frontend on the same generate() path.
 
 Options:
   --model <path>           Path to a GGUF file
@@ -47,8 +55,13 @@ Options:
   --top-k <int>            Sample from the k highest logits (default: 0 = all)
   --seed <int>             RNG seed for temp > 0 (default: 0)
   --n-ctx <int>            KV cache length (default: ${DEFAULT_N_CTX})
+  --backend <name>         naive (default, dequant-at-load), q8 (row-wise Q8_0 GEMV),
+                           q8dot (experimental integer vec_dot), wasm (stub)
   --dump-logits            Print last-position hash, argmax, min/max, top-8 (stderr)
   --stop-after-layer <k>   Run layers 0..=k only, then the lm_head (debug)
+  --serve                  OpenAI-compatible HTTP server
+  --host <addr>            Bind address for --serve (default: 127.0.0.1)
+  --port <int>             Bind port for --serve (default: 8080)
   --info                   Print GGUF metadata and exit
   --help                   Show this help
 `;
@@ -60,15 +73,19 @@ export type CliArgs = {
   ids: boolean;
   interactive: boolean;
   noThink: boolean;
+  serve: boolean;
   model: string | undefined;
   prompt: string | undefined;
   system: string | undefined;
+  host: string;
+  port: number;
   n: number;
   temp: number;
   topK: number;
   seed: number;
   nCtx: number | undefined;
   stopAfterLayer: number | undefined;
+  backend: BackendName;
 };
 
 export function parseArgs(argv: string[]): CliArgs {
@@ -79,15 +96,19 @@ export function parseArgs(argv: string[]): CliArgs {
     ids: false,
     interactive: false,
     noThink: false,
+    serve: false,
     model: undefined,
     prompt: undefined,
     system: undefined,
+    host: "127.0.0.1",
+    port: 8080,
     n: 16,
     temp: 0,
     topK: 0,
     seed: 0,
     nCtx: undefined,
     stopAfterLayer: undefined,
+    backend: "naive",
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -132,6 +153,18 @@ export function parseArgs(argv: string[]): CliArgs {
       case "--no-think":
         args.noThink = true;
         break;
+      case "--serve":
+        args.serve = true;
+        break;
+      case "--host":
+        args.host = take("--host");
+        break;
+      case "--port":
+        args.port = Number(take("--port"));
+        if (!Number.isInteger(args.port) || args.port < 1 || args.port > 65535) {
+          throw new Error("--port must be an integer 1..65535");
+        }
+        break;
       case "--n":
         args.n = Number(take("--n"));
         if (!Number.isInteger(args.n) || args.n < 0) {
@@ -162,6 +195,14 @@ export function parseArgs(argv: string[]): CliArgs {
           throw new Error("--n-ctx must be a positive integer");
         }
         break;
+      case "--backend": {
+        const name = take("--backend");
+        if (!isBackendName(name)) {
+          throw new Error(`--backend must be naive, q8, q8dot, or wasm (got ${JSON.stringify(name)})`);
+        }
+        args.backend = name;
+        break;
+      }
       case "--stop-after-layer":
         args.stopAfterLayer = Number(take("--stop-after-layer"));
         if (!Number.isInteger(args.stopAfterLayer) || args.stopAfterLayer < -1) {
@@ -215,20 +256,24 @@ function heapLimitMb(): number {
   return v8.getHeapStatistics().heap_size_limit / (1024 * 1024);
 }
 
-function warnHeap(): void {
+function warnHeap(backend: BackendName): void {
   const limit = heapLimitMb();
-  if (limit < 4000) {
-    console.error(
-      `ts-llm: heap limit is ${limit.toFixed(0)} MB; use node --max-old-space-size=8192 (Q8_0 dequant is ~2.4 GB)`,
-    );
+  const packed = backend === "q8" || backend === "q8dot";
+  const need = packed ? 1500 : 4000;
+  if (limit < need) {
+    const hint = packed
+      ? "Q8_0 packed weights are ~0.6 GB"
+      : "use node --max-old-space-size=8192 (Q8_0 dequant is ~2.4 GB)";
+    console.error(`ts-llm: heap limit is ${limit.toFixed(0)} MB; ${hint}`);
   }
 }
 
-function loadModel(model: string, nCtx: number | undefined): LoadedModel {
-  warnHeap();
+function loadModel(model: string, nCtx: number | undefined, backend: BackendName): LoadedModel {
+  warnHeap(backend);
   const t0 = Date.now();
   const loaded = load(model, {
     nCtx,
+    backend,
     onProgress: (p) => {
       if (process.stderr.isTTY) {
         process.stderr.write(`\rloading weights ${p.done}/${p.total}`.padEnd(40));
@@ -237,7 +282,7 @@ function loadModel(model: string, nCtx: number | undefined): LoadedModel {
   });
   if (process.stderr.isTTY) process.stderr.write("\r".padEnd(40) + "\r");
   process.stderr.write(
-    `loaded ${loaded.config.name ?? "qwen3"} in ${((Date.now() - t0) / 1000).toFixed(1)}s  n_ctx=${loaded.nCtx}\n`,
+    `loaded ${loaded.config.name ?? "qwen3"} in ${((Date.now() - t0) / 1000).toFixed(1)}s  n_ctx=${loaded.nCtx}  backend=${backend}\n`,
   );
   return loaded;
 }
@@ -265,7 +310,7 @@ async function runPrompt(args: CliArgs): Promise<void> {
     return;
   }
 
-  const loaded = loadModel(args.model, args.nCtx);
+  const loaded = loadModel(args.model, args.nCtx, args.backend);
   const prompt = oneShotPrompt(args, args.prompt);
   if (args.system !== undefined) {
     process.stderr.write(`chat template: Qwen3 ChatML  think=${args.noThink ? "off" : "on"}\n`);
@@ -357,6 +402,52 @@ async function generateTurn(
   return text;
 }
 
+async function runServe(args: CliArgs): Promise<void> {
+  if (args.model === undefined) {
+    console.error("ts-llm: --serve requires --model <path>");
+    process.exitCode = 1;
+    return;
+  }
+  if (args.interactive) {
+    console.error("ts-llm: --serve cannot be combined with --interactive");
+    process.exitCode = 1;
+    return;
+  }
+  if (args.prompt !== undefined) {
+    console.error("ts-llm: --serve cannot be combined with --prompt; POST /v1/completions instead");
+    process.exitCode = 1;
+    return;
+  }
+  if (args.system !== undefined) {
+    console.error("ts-llm: --serve cannot be combined with --system; pass system in messages");
+    process.exitCode = 1;
+    return;
+  }
+
+  const loaded = loadModel(args.model, args.nCtx, args.backend);
+  const engine = engineFromLoaded(loaded);
+  const started = await startServer({
+    engine,
+    host: args.host,
+    port: args.port,
+    defaults: {
+      n: args.n,
+      temp: args.temp,
+      topK: args.topK,
+      seed: args.seed,
+      enableThinking: !args.noThink,
+    },
+  });
+  process.stderr.write(
+    `serving ${started.url}  model=${modelId(loaded)}  think=${args.noThink ? "off" : "on"}\n` +
+      `  GET  /v1/models  GET /openapi.json\n` +
+      `  POST /v1/chat/completions  POST /v1/completions\n`,
+  );
+  await new Promise<void>(() => {
+    /* run until SIGINT */
+  });
+}
+
 async function runInteractive(args: CliArgs): Promise<void> {
   if (args.model === undefined) {
     console.error("ts-llm: --interactive requires --model <path>");
@@ -364,7 +455,7 @@ async function runInteractive(args: CliArgs): Promise<void> {
     return;
   }
 
-  const loaded = loadModel(args.model, args.nCtx);
+  const loaded = loadModel(args.model, args.nCtx, args.backend);
   process.stderr.write(
     `chat template: Qwen3 ChatML  think=${args.noThink ? "off" : "on"}  /exit to quit, /reset to clear\n`,
   );
@@ -443,14 +534,25 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return;
   }
 
-  if (args.noThink && args.system === undefined && !args.interactive) {
-    console.error("ts-llm: --no-think requires --system or --interactive");
+  if (args.noThink && args.system === undefined && !args.interactive && !args.serve) {
+    console.error("ts-llm: --no-think requires --system, --interactive, or --serve");
     process.exitCode = 1;
     return;
   }
-  if (args.system !== undefined && args.prompt === undefined && !args.interactive) {
+  if (args.system !== undefined && args.prompt === undefined && !args.interactive && !args.serve) {
     console.error("ts-llm: --system requires --prompt or --interactive");
     process.exitCode = 1;
+    return;
+  }
+
+  if (args.serve) {
+    try {
+      await runServe(args);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`ts-llm: ${message}`);
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -476,7 +578,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return;
   }
 
-  console.error("ts-llm: need --info, --prompt, or --interactive");
+  console.error("ts-llm: need --info, --prompt, --interactive, or --serve");
   process.exitCode = 1;
 }
 

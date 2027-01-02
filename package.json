@@ -9,6 +9,7 @@
   },
   "scripts": {
     "cli": "node --max-old-space-size=8192 src/cli.ts",
+    "serve": "node --max-old-space-size=8192 src/cli.ts --serve",
     "typecheck": "tsc --noEmit",
     "test": "node --test 'tests/**/*.test.ts'"
   },

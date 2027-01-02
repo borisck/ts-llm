@@ -4,8 +4,10 @@ import {
   requireTensor,
   type GgufFile,
 } from "../gguf/reader.ts";
-import { elementCount } from "../gguf/types.ts";
+import { elementCount, GgmlType } from "../gguf/types.ts";
+import { isQ8Matrix, type GemvMatrix, type Q8Matrix } from "../math/backend.ts";
 import { dequantTensor } from "../quant/dequant.ts";
+import { dequantRowQ8_0, q8_0RowBytes } from "../quant/q8_0.ts";
 import type { Qwen3Config } from "./config.ts";
 
 /**
@@ -19,13 +21,13 @@ export type Qwen3LayerWeights = {
   /** `[n_embd]` */
   attnNorm: Float32Array;
   /** `[n_head * head_dim, n_embd]` */
-  wq: Float32Array;
+  wq: GemvMatrix;
   /** `[n_kv * head_dim, n_embd]` */
-  wk: Float32Array;
+  wk: GemvMatrix;
   /** `[n_kv * head_dim, n_embd]` */
-  wv: Float32Array;
+  wv: GemvMatrix;
   /** `[n_embd, n_head * head_dim]` */
-  wo: Float32Array;
+  wo: GemvMatrix;
   /** `[head_dim]` — RMSNorm each Q head before RoPE. */
   qNorm: Float32Array;
   /** `[head_dim]` — RMSNorm each K head before RoPE. */
@@ -33,23 +35,23 @@ export type Qwen3LayerWeights = {
   /** `[n_embd]` */
   ffnNorm: Float32Array;
   /** `[n_ff, n_embd]` */
-  ffnGate: Float32Array;
+  ffnGate: GemvMatrix;
   /** `[n_ff, n_embd]` */
-  ffnUp: Float32Array;
+  ffnUp: GemvMatrix;
   /** `[n_embd, n_ff]` */
-  ffnDown: Float32Array;
+  ffnDown: GemvMatrix;
 };
 
 export type Qwen3Weights = {
   /** `[n_vocab, n_embd]` — row `t` is token `t`'s embedding. */
-  tokenEmbd: Float32Array;
+  tokenEmbd: GemvMatrix;
   /** `[n_embd]` */
   outputNorm: Float32Array;
   /**
    * `[n_vocab, n_embd]` lm_head. Same object as `tokenEmbd` when the
    * GGUF omits `output.weight` (Qwen3-0.6B).
    */
-  output: Float32Array;
+  output: GemvMatrix;
   layers: Qwen3LayerWeights[];
 };
 
@@ -87,6 +89,45 @@ function requireLen(name: string, buf: Float32Array, n: number): void {
   }
 }
 
+function requireMatrix(name: string, A: GemvMatrix, rows: number, cols: number): void {
+  if (isQ8Matrix(A)) {
+    if (A.rows !== rows || A.cols !== cols) {
+      throw new Error(`${name}: q8_0 [${A.rows}, ${A.cols}] != [${rows}, ${cols}]`);
+    }
+    const need = q8_0RowBytes(cols) * rows;
+    if (A.data.byteLength !== need) {
+      throw new Error(`${name}: q8_0 payload ${A.data.byteLength} != ${need}`);
+    }
+    return;
+  }
+  requireLen(name, A, rows * cols);
+}
+
+/** Copy row `row` of a gemv matrix into `out` (dequant one Q8_0 row if needed). */
+export function copyWeightRow(A: GemvMatrix, row: number, cols: number, out: Float32Array): void {
+  requireLen("out", out, cols);
+  if (A instanceof Float32Array) {
+    const n = A.length;
+    if (n % cols !== 0) {
+      throw new Error(`f32 matrix length ${n} is not a multiple of cols ${cols}`);
+    }
+    const rows = n / cols;
+    if (!Number.isInteger(row) || row < 0 || row >= rows) {
+      throw new Error(`row ${row} out of range 0..${rows - 1}`);
+    }
+    out.set(A.subarray(row * cols, row * cols + cols));
+    return;
+  }
+  if (A.cols !== cols) {
+    throw new Error(`q8_0 cols ${A.cols} != ${cols}`);
+  }
+  if (!Number.isInteger(row) || row < 0 || row >= A.rows) {
+    throw new Error(`row ${row} out of range 0..${A.rows - 1}`);
+  }
+  const rowBytes = q8_0RowBytes(cols);
+  dequantRowQ8_0(A.data.subarray(row * rowBytes, row * rowBytes + rowBytes), cols, out);
+}
+
 export function validateQwen3Weights(config: Qwen3Config, weights: Qwen3Weights): void {
   validateQwen3Config(config);
   const nEmbd = config.embeddingLength;
@@ -95,9 +136,9 @@ export function validateQwen3Weights(config: Qwen3Config, weights: Qwen3Weights)
   const nKv = kvDim(config);
   const headDim = config.keyLength;
 
-  requireLen("token_embd.weight", weights.tokenEmbd, config.vocabSize * nEmbd);
+  requireMatrix("token_embd.weight", weights.tokenEmbd, config.vocabSize, nEmbd);
   requireLen("output_norm.weight", weights.outputNorm, nEmbd);
-  requireLen("output.weight", weights.output, config.vocabSize * nEmbd);
+  requireMatrix("output.weight", weights.output, config.vocabSize, nEmbd);
 
   if (weights.layers.length !== config.blockCount) {
     throw new Error(`expected ${config.blockCount} layers, got ${weights.layers.length}`);
@@ -108,16 +149,16 @@ export function validateQwen3Weights(config: Qwen3Config, weights: Qwen3Weights)
     if (layer === undefined) throw new Error(`missing layer ${i}`);
     const p = `blk.${i}`;
     requireLen(`${p}.attn_norm.weight`, layer.attnNorm, nEmbd);
-    requireLen(`${p}.attn_q.weight`, layer.wq, nQ * nEmbd);
-    requireLen(`${p}.attn_k.weight`, layer.wk, nKv * nEmbd);
-    requireLen(`${p}.attn_v.weight`, layer.wv, nKv * nEmbd);
-    requireLen(`${p}.attn_output.weight`, layer.wo, nEmbd * nQ);
+    requireMatrix(`${p}.attn_q.weight`, layer.wq, nQ, nEmbd);
+    requireMatrix(`${p}.attn_k.weight`, layer.wk, nKv, nEmbd);
+    requireMatrix(`${p}.attn_v.weight`, layer.wv, nKv, nEmbd);
+    requireMatrix(`${p}.attn_output.weight`, layer.wo, nEmbd, nQ);
     requireLen(`${p}.attn_q_norm.weight`, layer.qNorm, headDim);
     requireLen(`${p}.attn_k_norm.weight`, layer.kNorm, headDim);
     requireLen(`${p}.ffn_norm.weight`, layer.ffnNorm, nEmbd);
-    requireLen(`${p}.ffn_gate.weight`, layer.ffnGate, nFf * nEmbd);
-    requireLen(`${p}.ffn_up.weight`, layer.ffnUp, nFf * nEmbd);
-    requireLen(`${p}.ffn_down.weight`, layer.ffnDown, nEmbd * nFf);
+    requireMatrix(`${p}.ffn_gate.weight`, layer.ffnGate, nFf, nEmbd);
+    requireMatrix(`${p}.ffn_up.weight`, layer.ffnUp, nFf, nEmbd);
+    requireMatrix(`${p}.ffn_down.weight`, layer.ffnDown, nEmbd, nFf);
   }
 }
 
@@ -178,6 +219,11 @@ export type WeightLoadProgress = {
 
 export type LoadWeightsOptions = {
   onProgress?: (p: WeightLoadProgress) => void;
+  /**
+   * Keep 2D Q8_0 tensors packed for row-wise GEMV. F32/F16 still dequant
+   * to f32. Default false (dequant every weight at load).
+   */
+  keepQ8?: boolean;
 };
 
 function requireShape(name: string, shape: readonly number[], expected: readonly number[]): void {
@@ -194,9 +240,10 @@ function requireShape(name: string, shape: readonly number[], expected: readonly
 }
 
 /**
- * Dequantize every Qwen3 weight to f32. GGUF dims are innermost-first, which
- * is already row-major `[rows, cols]` for `gemv`. Missing `output.weight`
- * ties the lm_head to `token_embd` (Qwen3-0.6B).
+ * Load Qwen3 weights. Default dequantizes every tensor to f32. With
+ * `keepQ8`, 2D Q8_0 tensors stay packed (`Q8Matrix`) for row-wise GEMV.
+ * GGUF dims are innermost-first, which is already row-major `[rows, cols]`
+ * for `gemv`. Missing `output.weight` ties the lm_head to `token_embd`.
  */
 export function loadQwen3Weights(
   file: GgufFile,
@@ -211,39 +258,58 @@ export function loadQwen3Weights(
   const headDim = config.keyLength;
   const vocab = config.vocabSize;
   const nLayer = config.blockCount;
+  const keepQ8 = opts.keepQ8 === true;
 
   const hasOutput = findTensor(file, "output.weight") !== undefined;
   const total = 2 + (hasOutput ? 1 : 0) + nLayer * 11;
   let done = 0;
 
-  const load = (name: string, shape: readonly number[]): Float32Array => {
+  const finish = (name: string): void => {
+    done++;
+    opts.onProgress?.({ done, total, name });
+  };
+
+  const loadF32 = (name: string, shape: readonly number[]): Float32Array => {
     const info = requireTensor(file, name);
     requireShape(name, info.shape, shape);
     const data = dequantTensor(readTensorData(file, name), info.type, elementCount(shape));
-    done++;
-    opts.onProgress?.({ done, total, name });
+    finish(name);
     return data;
   };
 
-  const tokenEmbd = load("token_embd.weight", [nEmbd, vocab]);
-  const outputNorm = load("output_norm.weight", [nEmbd]);
-  const output = hasOutput ? load("output.weight", [nEmbd, vocab]) : tokenEmbd;
+  const loadMat = (name: string, shape: readonly [number, number]): GemvMatrix => {
+    const info = requireTensor(file, name);
+    requireShape(name, info.shape, shape);
+    const raw = readTensorData(file, name);
+    finish(name);
+    const cols = shape[0];
+    const rows = shape[1];
+    if (keepQ8 && info.type === GgmlType.Q8_0) {
+      const packed: Q8Matrix = { kind: "q8_0", rows, cols, data: raw };
+      return packed;
+    }
+    return dequantTensor(raw, info.type, elementCount(shape));
+  };
+
+  const tokenEmbd = loadMat("token_embd.weight", [nEmbd, vocab]);
+  const outputNorm = loadF32("output_norm.weight", [nEmbd]);
+  const output = hasOutput ? loadMat("output.weight", [nEmbd, vocab]) : tokenEmbd;
 
   const layers: Qwen3LayerWeights[] = [];
   for (let i = 0; i < nLayer; i++) {
     const p = `blk.${i}`;
     layers.push({
-      attnNorm: load(`${p}.attn_norm.weight`, [nEmbd]),
-      wq: load(`${p}.attn_q.weight`, [nEmbd, nQ]),
-      wk: load(`${p}.attn_k.weight`, [nEmbd, nKv]),
-      wv: load(`${p}.attn_v.weight`, [nEmbd, nKv]),
-      wo: load(`${p}.attn_output.weight`, [nQ, nEmbd]),
-      qNorm: load(`${p}.attn_q_norm.weight`, [headDim]),
-      kNorm: load(`${p}.attn_k_norm.weight`, [headDim]),
-      ffnNorm: load(`${p}.ffn_norm.weight`, [nEmbd]),
-      ffnGate: load(`${p}.ffn_gate.weight`, [nEmbd, nFf]),
-      ffnUp: load(`${p}.ffn_up.weight`, [nEmbd, nFf]),
-      ffnDown: load(`${p}.ffn_down.weight`, [nFf, nEmbd]),
+      attnNorm: loadF32(`${p}.attn_norm.weight`, [nEmbd]),
+      wq: loadMat(`${p}.attn_q.weight`, [nEmbd, nQ]),
+      wk: loadMat(`${p}.attn_k.weight`, [nEmbd, nKv]),
+      wv: loadMat(`${p}.attn_v.weight`, [nEmbd, nKv]),
+      wo: loadMat(`${p}.attn_output.weight`, [nQ, nEmbd]),
+      qNorm: loadF32(`${p}.attn_q_norm.weight`, [headDim]),
+      kNorm: loadF32(`${p}.attn_k_norm.weight`, [headDim]),
+      ffnNorm: loadF32(`${p}.ffn_norm.weight`, [nEmbd]),
+      ffnGate: loadMat(`${p}.ffn_gate.weight`, [nEmbd, nFf]),
+      ffnUp: loadMat(`${p}.ffn_up.weight`, [nEmbd, nFf]),
+      ffnDown: loadMat(`${p}.ffn_down.weight`, [nFf, nEmbd]),
     });
   }
 
