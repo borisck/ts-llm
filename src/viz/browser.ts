@@ -29,3 +29,14 @@ export {
 export type { Q8Event, Q8Trace } from "./q8-block.ts";
 export { DEFAULT_TRAPS, runTrapTrace } from "./traps.ts";
 export type { TrapFlags, TrapTrace } from "./traps.ts";
+export {
+  gemvWeightName,
+  gemvXName,
+  gemvYLabel,
+  gqaIndex,
+  qkvIndex,
+  splitHead,
+} from "./cell-tip.ts";
+export type { CellTip } from "./cell-tip.ts";
+export { explainOps, stepExplain } from "./explain.ts";
+export type { IntoState, StepExplain, StepExplainInput } from "./explain.ts";

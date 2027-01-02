@@ -184,7 +184,7 @@ input[type="range"] {
 
 main {
   display: grid;
-  grid-template-columns: 11.5rem minmax(0, 1fr) 18rem;
+  grid-template-columns: 11.5rem minmax(0, 1fr) 26rem;
   min-height: 0;
 }
 
@@ -238,6 +238,49 @@ main {
   height: 420px;
 }
 
+#tip {
+  position: fixed;
+  z-index: 20;
+  min-width: 13rem;
+  max-width: 24rem;
+  padding: 0.45rem 0.65rem 0.5rem;
+  background: #1c222c;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+#tip[hidden] {
+  display: none;
+}
+
+#tip .tip-title {
+  color: var(--accent);
+  font-weight: 600;
+  margin-bottom: 0.15rem;
+}
+
+#tip .tip-index {
+  color: var(--text);
+}
+
+#tip .tip-value {
+  color: var(--ok);
+  font-weight: 600;
+  margin-top: 0.15rem;
+}
+
+#tip .tip-note {
+  color: var(--muted);
+  margin-top: 0.28rem;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 11px;
+}
+
 #spark {
   max-width: 28rem;
   height: 48px;
@@ -264,11 +307,66 @@ main {
   margin: 0 0 0.75rem;
 }
 
+#numbers .headline {
+  margin: 0 0 0.45rem;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+  line-height: 1.35;
+}
+
+#numbers .explain {
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  margin: 0 0 0.75rem;
+}
+
+#numbers .explain p {
+  margin: 0 0 0.55rem;
+}
+
+#numbers .explain .into {
+  color: var(--muted);
+  border-left: 3px solid var(--line);
+  padding: 0.2rem 0 0.2rem 0.55rem;
+  margin: 0.15rem 0 0.55rem;
+}
+
+#numbers .explain .into.active {
+  color: var(--text);
+  border-left-color: var(--accent);
+}
+
+#numbers .trace-note {
+  margin-top: -0.25rem;
+}
+
+#numbers .formula {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--text);
+  margin: 0 0 0.15rem;
+}
+
+#numbers .src {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  margin: 0 0 0.75rem;
+}
+
 #numbers dl {
   display: grid;
-  grid-template-columns: 5.5rem 1fr;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
   gap: 0.2rem 0.5rem;
   margin: 0 0 0.9rem;
+}
+
+#numbers dd {
+  overflow-wrap: break-word;
 }
 
 #numbers dt {

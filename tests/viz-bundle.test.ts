@@ -26,6 +26,8 @@ test("tiny-engine bundle has no fs / GGUF / server and matches disk", async () =
   assert.match(text, /runSampleTrace/);
   assert.match(text, /runQ8Trace/);
   assert.match(text, /runTrapTrace/);
+  assert.match(text, /gemvYLabel/);
+  assert.match(text, /stepExplain/);
   assert.doesNotMatch(text, /tokenizerSpecFromGguf/);
 
   assert.ok(fs.existsSync(diskPath), `missing ${diskPath}; run npm run viz:build`);

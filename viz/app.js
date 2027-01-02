@@ -1,4 +1,9 @@
 import {
+  gemvWeightName,
+  gemvXName,
+  gemvYLabel,
+  gqaIndex,
+  qkvIndex,
   QWEN2_SPLIT_PATTERN,
   runQ8Trace,
   runSampleTrace,
@@ -6,6 +11,7 @@ import {
   runTokenizeTrace,
   runTrapTrace,
   softmaxFrames,
+  stepExplain,
   TOKENIZE_FIXTURES,
 } from "./tiny-engine.js";
 
@@ -111,6 +117,11 @@ const OP_INFO = {
 
 const $ = (id) => document.getElementById(id);
 
+/** @type {{ x: number, y: number, w: number, h: number, tip: { title: string, index: string, value: string, note?: string } }[]} */
+let hits = [];
+/** @type {{ mx: number, my: number, clientX: number, clientY: number } | null} */
+let lastMouse = null;
+
 let scene = "decode";
 let trace = null;
 let tokTrace = null;
@@ -181,6 +192,156 @@ function residualScale(pos) {
     }
   }
   return m;
+}
+
+function escapeHtml(s) {
+  return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function addHit(x, y, w, h, tip) {
+  hits.push({ x, y, w: Math.max(w, 3), h: Math.max(h, 3), tip });
+}
+
+function tipAt(mx, my) {
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const h = hits[i];
+    if (mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h) return h.tip;
+  }
+  return null;
+}
+
+function placeTip(clientX, clientY, tip) {
+  const el = $("tip");
+  if (!tip) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const notes = (tip.note ?? "")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => `<div class="tip-note">${escapeHtml(line)}</div>`)
+    .join("");
+  el.innerHTML = `
+    <div class="tip-title">${escapeHtml(tip.title)}</div>
+    <div class="tip-index">${escapeHtml(tip.index)}</div>
+    <div class="tip-value">${escapeHtml(tip.value)}</div>
+    ${notes}
+  `;
+  const pad = 12;
+  const tw = el.offsetWidth;
+  const th = el.offsetHeight;
+  let left = clientX + 16;
+  let top = clientY + 16;
+  if (left + tw > window.innerWidth - pad) left = clientX - tw - 12;
+  if (top + th > window.innerHeight - pad) top = clientY - th - 12;
+  el.style.left = `${Math.max(pad, left)}px`;
+  el.style.top = `${Math.max(pad, top)}px`;
+}
+
+function onCanvasMove(e) {
+  const canvas = $("canvas");
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  lastMouse = { mx, my, clientX: e.clientX, clientY: e.clientY };
+  const tip = tipAt(mx, my);
+  canvas.style.cursor = tip ? "crosshair" : "default";
+  placeTip(e.clientX, e.clientY, tip);
+}
+
+function hideTip() {
+  lastMouse = null;
+  const el = $("tip");
+  if (el) el.hidden = true;
+  const canvas = $("canvas");
+  if (canvas) canvas.style.cursor = "default";
+}
+
+function refreshTip() {
+  if (!lastMouse) return;
+  const tip = tipAt(lastMouse.mx, lastMouse.my);
+  $("canvas").style.cursor = tip ? "crosshair" : "default";
+  placeTip(lastMouse.clientX, lastMouse.clientY, tip);
+}
+
+function cfgNow() {
+  return (
+    currentDecodeTrace()?.config ?? {
+      headCount: 2,
+      headCountKv: 1,
+      keyLength: 8,
+      embeddingLength: 32,
+      vocabSize: 16,
+    }
+  );
+}
+
+function defaultHeatTip(title, shape, r, c, v, idx, missing) {
+  const matrix = shape.length === 2;
+  return {
+    title,
+    index: matrix ? `[${r}, ${c}]  cell ${idx}` : `[${c}]`,
+    value: missing ? "no data (shape longer than buffer)" : fmt(v, 6),
+    note: "red > 0 · blue < 0 · zero-centered",
+  };
+}
+
+function tipVec(name, note) {
+  return (_r, c, v, _idx, missing) => ({
+    title: name,
+    index: `${name}[${c}]`,
+    value: missing ? "no data" : fmt(v, 6),
+    note: note ?? "red > 0 · blue < 0 · zero-centered",
+  });
+}
+
+function tipQkv(name) {
+  const cfg = cfgNow();
+  const nHead = name.includes(".k") || name.includes(".v") ? cfg.headCountKv : cfg.headCount;
+  const d = cfg.keyLength;
+  return (r, c, v, _idx, missing) => ({
+    title: name,
+    index: qkvIndex(name, r, c, nHead, d),
+    value: missing ? "out of range — fake head_dim" : fmt(v, 6),
+    note: `${name} is [n_head, head_dim], not hidden/n_heads (${cfg.embeddingLength}/${cfg.headCount} = ${cfg.embeddingLength / cfg.headCount})`,
+  });
+}
+
+function tipGqa(kind, shape) {
+  const cfg = cfgNow();
+  const nHead = shape[0];
+  const cols = shape[1];
+  const nRep = cfg.headCount / cfg.headCountKv;
+  if (kind === "attn") {
+    return (r, c, v, _idx, missing) => ({
+      title: "scratch.attn",
+      index: qkvIndex("scratch.attn", r, c, nHead, cols),
+      value: missing ? "no data" : fmt(v, 6),
+      note: "attention output  then × Wo into residual",
+    });
+  }
+  return (r, c, v, _idx, missing) => {
+    const kv = Math.floor(r / nRep);
+    return {
+      title: kind === "probs" ? "GQA softmax probs" : "GQA scores  (q·k)/√d",
+      index: gqaIndex(r, c, cols, kv),
+      value: missing ? "no data" : fmt(v, 6),
+      note:
+        kind === "probs"
+          ? `causal 0..${cols - 1}  query heads share KV head ${kv}`
+          : `scale 1/√${cfg.keyLength}  causal 0..${cols - 1}  query head ${r} reads KV ${kv}`,
+    };
+  };
+}
+
+function tipLogit(winner) {
+  return (i, v) => ({
+    title: "scratch.logits",
+    index: `t${i}`,
+    value: fmt(v, 6),
+    note: i === winner ? "argmax winner  temp = 0 greedy" : "tied lm_head: same memory as token_embd",
+  });
 }
 
 function color(v, scale) {
@@ -263,7 +424,7 @@ function fitCanvas(canvas) {
   return { ctx, w, h };
 }
 
-function drawHeatmap(ctx, x, y, w, h, data, shape, scale, title) {
+function drawHeatmap(ctx, x, y, w, h, data, shape, scale, title, opts) {
   ctx.fillStyle = "#8b939e";
   ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
   ctx.textAlign = "left";
@@ -280,7 +441,9 @@ function drawHeatmap(ctx, x, y, w, h, data, shape, scale, title) {
       const by = y + r * rh;
       const bw = Math.max(cw - 1, 1);
       const bh = Math.max(rh - 1, 1);
-      if (idx >= n) {
+      const missing = idx >= n;
+      const v = missing ? 0 : (data[idx] ?? 0);
+      if (missing) {
         ctx.fillStyle = "#1a1f28";
         ctx.fillRect(bx, by, bw, bh);
         ctx.strokeStyle = "#e07070";
@@ -288,16 +451,17 @@ function drawHeatmap(ctx, x, y, w, h, data, shape, scale, title) {
         ctx.moveTo(bx, by);
         ctx.lineTo(bx + bw, by + bh);
         ctx.stroke();
-        continue;
+      } else {
+        ctx.fillStyle = color(v, scale);
+        ctx.fillRect(bx, by, bw, bh);
       }
-      const v = data[idx] ?? 0;
-      ctx.fillStyle = color(v, scale);
-      ctx.fillRect(bx, by, bw, bh);
+      const tip = opts?.tip?.(r, c, v, idx, missing) ?? defaultHeatTip(title, shape, r, c, v, idx, missing);
+      addHit(bx, by, Math.max(cw, 3), Math.max(rh, 3), tip);
     }
   }
 }
 
-function drawBars(ctx, x, y, w, h, data, scale, winner, title, grey) {
+function drawBars(ctx, x, y, w, h, data, scale, winner, title, grey, opts) {
   ctx.fillStyle = "#8b939e";
   ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
   ctx.textAlign = "left";
@@ -306,6 +470,7 @@ function drawBars(ctx, x, y, w, h, data, scale, winner, title, grey) {
   const gap = 2;
   const bw = (w - gap * (n - 1)) / n;
   const mid = y + h / 2;
+  const labels = opts?.labels;
   ctx.strokeStyle = "#2a313c";
   ctx.beginPath();
   ctx.moveTo(x, mid);
@@ -323,6 +488,22 @@ function drawBars(ctx, x, y, w, h, data, scale, winner, title, grey) {
       ctx.strokeStyle = "#e0b040";
       ctx.strokeRect(bx - 0.5, y, bw + 1, h);
     }
+    const label = labels?.[i];
+    if (label) {
+      ctx.fillStyle = i === winner ? "#3dcc8a" : "#8b939e";
+      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(label, bx + bw / 2, y + h + 11);
+      ctx.textAlign = "left";
+      ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+    }
+    const tip = opts?.tip?.(i, v) ?? {
+      title,
+      index: label ?? `[${i}]`,
+      value: fmt(v, 6),
+      note: dropped ? "dropped by top-k" : i === winner ? "highlighted winner" : "red > 0 · blue < 0",
+    };
+    addHit(bx, y, bw + gap, h + (label ? 12 : 0), tip);
   }
 }
 
@@ -341,13 +522,24 @@ function drawPairing(ctx, cx, cy, R, m, q, heads, dim, pairing, stroke, fill, ra
     ctx.fillStyle = Array.isArray(fill) ? fill[hd % fill.length] : fill;
     for (let i = 0; i < nPairs; i++) {
       const [a, b] = pairAt(q, hd, dim, i, pairing);
+      const px = cx + (a / m) * R;
+      const py = cy - (b / m) * R;
       ctx.beginPath();
       ctx.moveTo(cx, cy);
-      ctx.lineTo(cx + (a / m) * R, cy - (b / m) * R);
+      ctx.lineTo(px, py);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(cx + (a / m) * R, cy - (b / m) * R, radius, 0, Math.PI * 2);
+      ctx.arc(px, py, radius, 0, Math.PI * 2);
       ctx.fill();
+      addHit(px - 8, py - 8, 16, 16, {
+        title: `RoPE ${pairing}`,
+        index: `head ${hd}  pair ${i}`,
+        value: `(${fmt(a, 4)}, ${fmt(b, 4)})`,
+        note:
+          pairing === "interleaved"
+            ? `pair dims (${2 * i}, ${2 * i + 1})`
+            : `NeoX pair dims (${i}, ${i + dim / 2})`,
+      });
     }
   }
 }
@@ -392,24 +584,25 @@ function argmaxArr(data) {
   return idx;
 }
 
-function drawSideBySideBars(ctx, pad, innerW, innerH, a, b, titleA, titleB) {
+function drawSideBySideBars(ctx, pad, innerW, innerH, a, b, titleA, titleB, optsA, optsB) {
   const scale = Math.max(absMax(a), absMax(b), 1e-6);
   const gap = 18;
   const h = (innerH - gap) / 2;
-  drawBars(ctx, pad, pad + 8, innerW, h - 8, a, scale, argmaxArr(a), titleA);
-  drawBars(ctx, pad, pad + 8 + h + gap, innerW, h - 8, b, scale, argmaxArr(b), titleB);
+  drawBars(ctx, pad, pad + 8, innerW, h - 8, a, scale, argmaxArr(a), titleA, undefined, optsA);
+  drawBars(ctx, pad, pad + 8 + h + gap, innerW, h - 8, b, scale, argmaxArr(b), titleB, undefined, optsB);
 }
 
-function drawSideBySideHeat(ctx, pad, innerW, innerH, a, b, titleA, titleB, scale) {
+function drawSideBySideHeat(ctx, pad, innerW, innerH, a, b, titleA, titleB, scale, optsA, optsB) {
   const sc = scale ?? Math.max(absMax(a.data), absMax(b.data), 1e-6);
   const gap = 16;
   const w = (innerW - gap) / 2;
-  drawHeatmap(ctx, pad, pad + 8, w, innerH - 8, a.data, a.shape, sc, titleA);
-  drawHeatmap(ctx, pad + w + gap, pad + 8, w, innerH - 8, b.data, b.shape, sc, titleB);
+  drawHeatmap(ctx, pad, pad + 8, w, innerH - 8, a.data, a.shape, sc, titleA, optsA);
+  drawHeatmap(ctx, pad + w + gap, pad + 8, w, innerH - 8, b.data, b.shape, sc, titleB, optsB);
 }
 
-function drawGemvInto(ctx, pad, innerW, innerH, gemv, row) {
+function drawGemvInto(ctx, pad, innerW, innerH, gemv, row, op) {
   const { rows, cols, A, x, y } = gemv;
+  const headDim = cfgNow().keyLength;
   const titleH = 18;
   const yH = 36;
   const xH = 36;
@@ -427,14 +620,32 @@ function drawGemvInto(ctx, pad, innerW, innerH, gemv, row) {
     A,
     [rows, cols],
     aScale,
-    `A [${rows}, ${cols}]  row ${row}   y[r] = Σ_c A[r,c] x[c]`,
+    `${gemvWeightName(op)}  [${rows}, ${cols}]  row ${row}   y[r] = Σ_c A[r,c] x[c]`,
+    {
+      tip: (r, c, v) => {
+        const xv = x[c] ?? 0;
+        return {
+          title: gemvWeightName(op),
+          index: `A[${r}, ${c}]`,
+          value: fmt(v, 6),
+          note: `× x[${c}] ${fmt(xv, 6)}  contrib ${fmt(v * xv, 6)}\n→ ${gemvYLabel(op, r, headDim)}${r === row ? "  (current row)" : ""}`,
+        };
+      },
+    },
   );
   const rh = gridH / rows;
   ctx.strokeStyle = "#e0b040";
   ctx.lineWidth = 2;
   ctx.strokeRect(pad, pad + titleH + row * rh, innerW, Math.max(rh, 2));
   ctx.lineWidth = 1;
-  drawHeatmap(ctx, pad, pad + titleH + gridH + gap, innerW, xH, x, [cols], xScale, "x");
+  drawHeatmap(ctx, pad, pad + titleH + gridH + gap, innerW, xH, x, [cols], xScale, gemvXName(op), {
+    tip: (_r, c, v) => ({
+      title: gemvXName(op),
+      index: `[${c}]`,
+      value: fmt(v, 6),
+      note: `hidden dim ${c}/${cols - 1}  dotted with A row ${row}`,
+    }),
+  });
   const partial = new Float32Array(rows);
   for (let r = 0; r <= row; r++) {
     let sum = 0;
@@ -452,6 +663,14 @@ function drawGemvInto(ctx, pad, innerW, innerH, gemv, row) {
     [rows],
     yScale,
     `y  rows 0..${row} of ${rows - 1}   y[${row}] = ${fmt(partial[row] ?? 0, 6)}`,
+    {
+      tip: (_r, c, v) => ({
+        title: "y  GEMV output",
+        index: gemvYLabel(op, c, headDim),
+        value: c > row ? "not yet (later rows)" : fmt(v, 6),
+        note: c === row ? "current output row" : c < row ? "already computed" : "step into to fill this row",
+      }),
+    },
   );
 }
 
@@ -477,6 +696,7 @@ function drawSoftmaxInto(ctx, pad, innerW, innerH, ev, frame) {
     scores.shape,
     scale,
     `${labels[cur.name]}  frame ${frame + 1}/4  ${JSON.stringify(scores.shape)}`,
+    { tip: tipGqa(cur.name === "probs" ? "probs" : "scores", scores.shape) },
   );
   drawBars(
     ctx,
@@ -488,6 +708,19 @@ function drawSoftmaxInto(ctx, pad, innerW, innerH, ev, frame) {
     scale,
     -1,
     "flattened heads × pos",
+    undefined,
+    {
+      tip: (i, v) => {
+        const seq = scores.shape[1];
+        const head = Math.floor(i / seq);
+        const pos = i % seq;
+        return {
+          title: labels[cur.name],
+          index: gqaIndex(head, pos, seq, Math.floor(head / (cfgNow().headCount / cfgNow().headCountKv))),
+          value: fmt(v, 6),
+        };
+      },
+    },
   );
 }
 
@@ -627,9 +860,19 @@ function drawSample(ctx, pad, innerW, innerH, ev) {
   const data = ev.logits ?? ev.scaled ?? ev.probs ?? [];
   const scale = Math.max(absMax(data), 1e-6);
   const winner = ev.winner ?? -1;
+  const labels = data.map((_, i) => `t${i}`);
   if (ev.op === "dart") {
     const cdf = ev.cdf ?? [];
-    drawBars(ctx, pad, pad + 8, innerW, innerH * 0.45, cdf, Math.max(absMax(cdf), 1), winner, `CDF  u = ${(ev.u ?? 0).toFixed(10)}`);
+    const cdfLabels = cdf.map((_, i) => `t${i}`);
+    drawBars(ctx, pad, pad + 8, innerW, innerH * 0.45, cdf, Math.max(absMax(cdf), 1), winner, `CDF  u = ${(ev.u ?? 0).toFixed(10)}`, undefined, {
+      labels: cdfLabels,
+      tip: (i, v) => ({
+        title: "inverse-CDF dart",
+        index: `t${i}`,
+        value: fmt(v, 6),
+        note: `accumulate until ≥ u = ${(ev.u ?? 0).toFixed(10)}`,
+      }),
+    });
     const uY = pad + 8 + innerH * 0.45 * (1 - (ev.u ?? 0));
     ctx.strokeStyle = "#e0b040";
     ctx.beginPath();
@@ -644,7 +887,10 @@ function drawSample(ctx, pad, innerW, innerH, ev) {
       pad,
       pad + innerH * 0.52,
     );
-    drawBars(ctx, pad, pad + innerH * 0.58, innerW, innerH * 0.38, ev.probs ?? [], 1, d?.landed ? d.i : winner, "probs", ev.grey);
+    drawBars(ctx, pad, pad + innerH * 0.58, innerW, innerH * 0.38, ev.probs ?? [], 1, d?.landed ? d.i : winner, "probs", ev.grey, {
+      labels,
+      tip: tipLogit(d?.landed ? d.i : winner),
+    });
     void uY;
     return;
   }
@@ -658,7 +904,7 @@ function drawSample(ctx, pad, innerW, innerH, ev) {
           : ev.op === "topk"
             ? "top-k  grey = dropped"
             : "sampled";
-  drawBars(ctx, pad, pad + 8, innerW, innerH - 8, data, scale, winner, title, ev.grey);
+  drawBars(ctx, pad, pad + 8, innerW, innerH - 8, data, scale, winner, title, ev.grey, { labels, tip: tipLogit(winner) });
 }
 
 function drawQ8(ctx, pad, innerW, innerH, ev) {
@@ -706,6 +952,7 @@ function drawStage(ev) {
   const canvas = $("canvas");
   const { ctx, w, h } = fitCanvas(canvas);
   ctx.clearRect(0, 0, w, h);
+  hits = [];
   const pad = 28;
   const innerW = w - pad * 2;
   const innerH = h - pad * 2;
@@ -726,7 +973,7 @@ function drawStage(ev) {
   const scaleX = residualScale(ev.pos);
 
   if (into?.kind === "gemv" && ev.gemv) {
-    drawGemvInto(ctx, pad, innerW, innerH, ev.gemv, into.row);
+    drawGemvInto(ctx, pad, innerW, innerH, ev.gemv, into.row, ev.op);
     return;
   }
   if (into?.kind === "softmax" && ev.op === "gqa") {
@@ -738,9 +985,19 @@ function drawStage(ev) {
 
   const tensor = (name) => ev.tensors[name];
 
-  if (ev.op === "embed" || ev.op === "gemv_q" || ev.op === "gemv_k" || ev.op === "gemv_v") {
+  if (ev.op === "embed") {
+    const t = tensor("scratch.x");
+    drawHeatmap(ctx, pad, pad + 8, innerW, innerH - 8, t.data, t.shape, absMax(t.data), `${t.name} ${JSON.stringify(t.shape)}`, {
+      tip: tipVec("scratch.x", `copyWeightRow token_embd[t${ev.token}]  residual starts here`),
+    });
+    return;
+  }
+
+  if (ev.op === "gemv_q" || ev.op === "gemv_k" || ev.op === "gemv_v") {
     const t = tensor(OP_INFO[ev.op].primary);
-    drawHeatmap(ctx, pad, pad + 8, innerW, innerH - 8, t.data, t.shape, absMax(t.data), `${t.name} ${JSON.stringify(t.shape)}`);
+    drawHeatmap(ctx, pad, pad + 8, innerW, innerH - 8, t.data, t.shape, absMax(t.data), `${t.name} ${JSON.stringify(t.shape)}`, {
+      tip: tipQkv(t.name),
+    });
     return;
   }
 
@@ -748,7 +1005,9 @@ function drawStage(ev) {
     const a = tensor("scratch.x");
     const b = tensor("scratch.xn");
     const sc = Math.max(absMax(a.data), absMax(b.data));
-    drawHeatmap(ctx, pad, pad + 8, innerW, (innerH - 24) / 2, a.data, a.shape, sc, "scratch.x before");
+    drawHeatmap(ctx, pad, pad + 8, innerW, (innerH - 24) / 2, a.data, a.shape, sc, "scratch.x before", {
+      tip: tipVec("scratch.x", "residual before RMSNorm"),
+    });
     drawHeatmap(
       ctx,
       pad,
@@ -759,6 +1018,7 @@ function drawStage(ev) {
       b.shape,
       sc,
       "scratch.xn after RMSNorm",
+      { tip: tipVec("scratch.xn", "RMSNorm output  last dim is hidden, not head_dim") },
     );
     return;
   }
@@ -766,8 +1026,12 @@ function drawStage(ev) {
   if (ev.op === "qk_norm") {
     const q = tensor("scratch.q");
     const k = tensor("scratch.k");
-    drawHeatmap(ctx, pad, pad + 8, innerW, innerH * 0.55, q.data, q.shape, absMax(q.data), "scratch.q  [2, 8] after per-head RMS");
-    drawHeatmap(ctx, pad, pad + innerH * 0.7, innerW, innerH * 0.22, k.data, k.shape, absMax(k.data), "scratch.k  [1, 8]");
+    drawHeatmap(ctx, pad, pad + 8, innerW, innerH * 0.55, q.data, q.shape, absMax(q.data), "scratch.q  [2, 8] after per-head RMS", {
+      tip: tipQkv("scratch.q"),
+    });
+    drawHeatmap(ctx, pad, pad + innerH * 0.7, innerW, innerH * 0.22, k.data, k.shape, absMax(k.data), "scratch.k  [1, 8]", {
+      tip: tipQkv("scratch.k"),
+    });
     return;
   }
 
@@ -786,10 +1050,19 @@ function drawStage(ev) {
     ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
     ctx.fillText(`KV slots 0..${nCtx - 1}  write pos ${ev.pos}`, pad, pad);
     for (let i = 0; i < nCtx; i++) {
+      const sx = pad + i * (slotW + 4);
       ctx.fillStyle = i === ev.pos ? "#e0b040" : i < ev.pos ? "#5a6573" : "#2a313c";
-      ctx.fillRect(pad + i * (slotW + 4), pad + 12, slotW, 16);
+      ctx.fillRect(sx, pad + 12, slotW, 16);
+      addHit(sx, pad + 12, slotW, 16, {
+        title: "KV cache slot",
+        index: `pos ${i}/${nCtx - 1}`,
+        value: i === ev.pos ? "writing now" : i < ev.pos ? "filled" : "empty",
+        note: "offset = ((layer · nKv + h) · nCtx + pos) · d",
+      });
     }
-    drawHeatmap(ctx, pad, pad + 56, innerW, (innerH - 70) / 2, k.data, k.shape, absMax(k.data), "scratch.k written");
+    drawHeatmap(ctx, pad, pad + 56, innerW, (innerH - 70) / 2, k.data, k.shape, absMax(k.data), "scratch.k written", {
+      tip: tipQkv("scratch.k"),
+    });
     drawHeatmap(
       ctx,
       pad,
@@ -800,6 +1073,7 @@ function drawStage(ev) {
       v.shape,
       absMax(v.data),
       "scratch.v written",
+      { tip: tipQkv("scratch.v") },
     );
     return;
   }
@@ -808,10 +1082,25 @@ function drawStage(ev) {
     const scores = tensor("scores");
     const probs = tensor("probs");
     const sc = Math.max(absMax(scores.data), 1e-6);
-    drawHeatmap(ctx, pad, pad + 8, innerW, innerH * 0.28, scores.data, scores.shape, sc, `scores ${JSON.stringify(scores.shape)}  (causal 0..${ev.pos})`);
-    drawHeatmap(ctx, pad, pad + innerH * 0.4, innerW, innerH * 0.28, probs.data, probs.shape, 1, "probs after softmax");
+    drawHeatmap(
+      ctx,
+      pad,
+      pad + 8,
+      innerW,
+      innerH * 0.28,
+      scores.data,
+      scores.shape,
+      sc,
+      `scores ${JSON.stringify(scores.shape)}  (causal 0..${ev.pos})`,
+      { tip: tipGqa("scores", scores.shape) },
+    );
+    drawHeatmap(ctx, pad, pad + innerH * 0.4, innerW, innerH * 0.28, probs.data, probs.shape, 1, "probs after softmax", {
+      tip: tipGqa("probs", probs.shape),
+    });
     const attn = tensor("scratch.attn");
-    drawHeatmap(ctx, pad, pad + innerH * 0.76, innerW, innerH * 0.18, attn.data, attn.shape, absMax(attn.data), "scratch.attn");
+    drawHeatmap(ctx, pad, pad + innerH * 0.76, innerW, innerH * 0.18, attn.data, attn.shape, absMax(attn.data), "scratch.attn", {
+      tip: tipGqa("attn", attn.shape),
+    });
     return;
   }
 
@@ -820,16 +1109,26 @@ function drawStage(ev) {
     const dx = tensor("scratch.dx");
     const pre = x.data.map((v, i) => v - (dx.data[i] ?? 0));
     const row = (innerH - 36) / 3;
-    drawHeatmap(ctx, pad, pad + 8, innerW, row, pre, x.shape, scaleX, "x before add");
-    drawHeatmap(ctx, pad, pad + 20 + row, innerW, row, dx.data, dx.shape, scaleX, "scratch.dx  (same scale)");
-    drawHeatmap(ctx, pad, pad + 32 + row * 2, innerW, row, x.data, x.shape, scaleX, "scratch.x after residual");
+    drawHeatmap(ctx, pad, pad + 8, innerW, row, pre, x.shape, scaleX, "x before add", {
+      tip: tipVec("scratch.x", "residual before skip add"),
+    });
+    drawHeatmap(ctx, pad, pad + 20 + row, innerW, row, dx.data, dx.shape, scaleX, "scratch.dx  (same scale)", {
+      tip: tipVec("scratch.dx", "delta from attn@Wo or SwiGLU — most of x survives"),
+    });
+    drawHeatmap(ctx, pad, pad + 32 + row * 2, innerW, row, x.data, x.shape, scaleX, "scratch.x after residual", {
+      tip: tipVec("scratch.x", "after skip: x ← x + dx"),
+    });
     return;
   }
 
   if (ev.op === "lm_head" || ev.op === "sample") {
     const t = tensor("scratch.logits");
     const winner = t.argmax ?? 0;
-    drawBars(ctx, pad, pad + 8, innerW, innerH - 8, t.data, absMax(t.data), winner, "scratch.logits  [16]");
+    const labels = t.data.map((_, i) => `t${i}`);
+    drawBars(ctx, pad, pad + 8, innerW, innerH - 22, t.data, absMax(t.data), winner, "scratch.logits  [16]", undefined, {
+      labels,
+      tip: tipLogit(winner),
+    });
     return;
   }
 
@@ -880,6 +1179,9 @@ function drawTrapStage(ctx, pad, innerW, innerH, ev) {
       ev.tensors["scratch.q"],
       `healthy scratch.q ${JSON.stringify(healthy.tensors["scratch.q"].shape)}`,
       `${trapTrace.flags.skipQKNorm ? "skipped RMS" : "fake shape"} ${JSON.stringify(ev.tensors["scratch.q"].shape)}`,
+      undefined,
+      { tip: tipQkv("scratch.q") },
+      { tip: tipQkv("scratch.q") },
     );
     return true;
   }
@@ -895,6 +1197,9 @@ function drawTrapStage(ctx, pad, innerW, innerH, ev) {
       ev.tensors[name],
       `healthy ${name} ${JSON.stringify(healthy.tensors[name].shape)}`,
       `fake head_dim ${JSON.stringify(ev.tensors[name].shape)}  ${ev.tensors[name].data.length} cells`,
+      undefined,
+      { tip: tipQkv(name) },
+      { tip: tipQkv(name) },
     );
     return true;
   }
@@ -908,16 +1213,23 @@ function drawTrapStage(ctx, pad, innerW, innerH, ev) {
     const gap = 14;
     const colW = (innerW - gap) / 2;
     const rowH = (innerH - 24) / 2;
-    drawHeatmap(ctx, pad, pad + 8, colW, rowH - 8, hs.data, hs.shape, sc, `healthy scores ${JSON.stringify(hs.shape)}`);
-    drawHeatmap(ctx, pad + colW + gap, pad + 8, colW, rowH - 8, ms.data, ms.shape, sc, `mutated scores ${JSON.stringify(ms.shape)}`);
-    drawHeatmap(ctx, pad, pad + 16 + rowH, colW, rowH - 8, hp.data, hp.shape, 1, "healthy probs");
-    drawHeatmap(ctx, pad + colW + gap, pad + 16 + rowH, colW, rowH - 8, mp.data, mp.shape, 1, "mutated probs");
+    drawHeatmap(ctx, pad, pad + 8, colW, rowH - 8, hs.data, hs.shape, sc, `healthy scores ${JSON.stringify(hs.shape)}`, {
+      tip: tipGqa("scores", hs.shape),
+    });
+    drawHeatmap(ctx, pad + colW + gap, pad + 8, colW, rowH - 8, ms.data, ms.shape, sc, `mutated scores ${JSON.stringify(ms.shape)}`, {
+      tip: tipGqa("scores", ms.shape),
+    });
+    drawHeatmap(ctx, pad, pad + 16 + rowH, colW, rowH - 8, hp.data, hp.shape, 1, "healthy probs", { tip: tipGqa("probs", hp.shape) });
+    drawHeatmap(ctx, pad + colW + gap, pad + 16 + rowH, colW, rowH - 8, mp.data, mp.shape, 1, "mutated probs", {
+      tip: tipGqa("probs", mp.shape),
+    });
     return true;
   }
 
   if ((ev.op === "lm_head" || ev.op === "sample") && healthy && mathTrapOn()) {
     const a = healthy.tensors["scratch.logits"].data;
     const b = ev.tensors["scratch.logits"].data;
+    const labels = a.map((_, i) => `t${i}`);
     drawSideBySideBars(
       ctx,
       pad,
@@ -927,6 +1239,8 @@ function drawTrapStage(ctx, pad, innerW, innerH, ev) {
       b,
       `healthy logits  argmax t${argmaxArr(a)}`,
       `mutated logits  argmax t${argmaxArr(b)}  L∞ ${trapTrace.logitsDiff.toExponential(2)}`,
+      { labels, tip: tipLogit(argmaxArr(a)) },
+      { labels: b.map((_, i) => `t${i}`), tip: tipLogit(argmaxArr(b)) },
     );
     return true;
   }
@@ -970,6 +1284,25 @@ function drawSpark() {
   ctx.fill();
 }
 
+function explainHtml(ev) {
+  const ex = stepExplain({
+    scene,
+    op: ev.op,
+    into,
+    token: ev.token,
+    pos: ev.pos,
+    gemvRows: ev.gemv?.rows,
+    headDim: cfgNow().keyLength,
+  });
+  const paras = ex.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("");
+  const intoCls = ex.intoActive ? "into active" : "into";
+  const intoBlock = ex.into ? `<p class="${intoCls}">${escapeHtml(ex.into)}</p>` : "";
+  const info = isDecodeLike() ? OP_INFO[ev.op] : null;
+  const formula = info?.formula ? `<p class="formula">${escapeHtml(info.formula)}</p>` : "";
+  const src = info?.src ? `<p class="src">${escapeHtml(info.src)}</p>` : "";
+  return `<p class="headline">${escapeHtml(ex.headline)}</p><div class="explain">${paras}${intoBlock}</div>${formula}${src}`;
+}
+
 function renderNumbers(ev) {
   if (!isDecodeLike()) {
     const rows = [["formula", ev.note ?? ""], ["src", srcFor(ev)]];
@@ -991,8 +1324,9 @@ function renderNumbers(ev) {
     if (into?.kind === "roundf") rows.push(["into", `qs[${into.j}]`]);
     $("numbers").innerHTML = `
       <h2>${ev.op}</h2>
-      <p class="note">${ev.note ?? ""}</p>
-      <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
+      ${explainHtml(ev)}
+      <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v)}</dd>`).join("")}</dl>
+      <p class="note">hover a cell — name, index, value</p>
     `;
     return;
   }
@@ -1005,8 +1339,6 @@ function renderNumbers(ev) {
     ["mean", primary ? fmt(primary.mean) : ""],
     ["rms", primary ? fmt(primary.rms) : ""],
     ["argmax", primary?.argmax ?? ""],
-    ["formula", info.formula],
-    ["src", info.src],
   ];
   if (primary?.hash) rows.splice(5, 0, ["hash", primary.hash]);
   if (into?.kind === "gemv" && ev.gemv) {
@@ -1045,11 +1377,13 @@ function renderNumbers(ev) {
 
   $("numbers").innerHTML = `
     <h2>${ev.op}</h2>
-    <p class="note">${ev.note ?? ""}</p>
-    <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
+    ${explainHtml(ev)}
+    ${ev.note ? `<p class="note trace-note">${escapeHtml(ev.note)}</p>` : ""}
+    <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`).join("")}</dl>
     <div>${Object.keys(ev.tensors)
       .map((n) => n)
       .join(", ")}</div>
+    <p class="note">hover a cell — buffer, [head, dim], value</p>
     ${extra}
   `;
 }
@@ -1206,6 +1540,7 @@ function render() {
   renderPipeline(ev);
   renderNumbers(ev);
   drawStage(ev);
+  refreshTip();
   renderFooter(ev);
   const events = activeEvents();
   $("back").disabled = index <= 0 && !into;
@@ -1580,6 +1915,9 @@ function main() {
       else startPlay();
     }
   });
+  const canvas = $("canvas");
+  canvas.addEventListener("mousemove", onCanvasMove);
+  canvas.addEventListener("mouseleave", hideTip);
   window.addEventListener("resize", render);
   rerun();
 }
