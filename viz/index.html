@@ -15,6 +15,7 @@
         <button type="button" data-scene="tokenize">tokenize</button>
         <button type="button" data-scene="sample">sample</button>
         <button type="button" data-scene="q8">q8</button>
+        <button type="button" data-scene="traps">traps</button>
       </nav>
       <div id="decode-edit" class="prompt-edit">
         <label>canned
@@ -38,6 +39,11 @@
         <label>temp <input id="temp" type="range" min="0" max="20" value="0" /> <span id="temp-val">0</span></label>
         <label>top-k <input id="topk" type="range" min="0" max="16" value="0" /> <span id="topk-val">0</span></label>
         <label>seed <input id="seed" type="number" min="0" step="1" value="0" /></label>
+      </div>
+      <div id="traps-edit" class="prompt-edit" hidden>
+        <label><input id="trap-qk" type="checkbox" /> skip QK-Norm</label>
+        <label><input id="trap-rope" type="checkbox" /> interleaved RoPE</label>
+        <label><input id="trap-headdim" type="checkbox" /> fake head_dim = hidden/heads</label>
       </div>
       <div id="prompt" class="prompt"></div>
       <div id="meta" class="meta"></div>

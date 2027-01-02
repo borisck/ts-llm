@@ -27,3 +27,5 @@ export {
   runQ8Trace,
 } from "./q8-block.ts";
 export type { Q8Event, Q8Trace } from "./q8-block.ts";
+export { DEFAULT_TRAPS, runTrapTrace } from "./traps.ts";
+export type { TrapFlags, TrapTrace } from "./traps.ts";

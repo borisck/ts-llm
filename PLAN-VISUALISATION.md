@@ -323,7 +323,7 @@ Same discipline as PLAN.md: exit criterion before the next phase. Engine identit
 - [x] V1 — recorded tiny-net page
 - [x] V2 — live in-tab tiny net
 - [x] V3 — tokenizer + sample + Q8 scenes
-- [ ] V4 — identity-trap toggles
+- [x] V4 — identity-trap toggles
 - [ ] V5 — optional live 0.6B summaries
 
 ### V0 — trace sibling
@@ -363,8 +363,8 @@ Exit: three extra scenes reachable from the same page; tokenizer ids on `"Hello"
 
 ### V4 — identity traps
 
-- [ ] Toggles in §6 Scene X. Side-by-side or overlay: healthy vs mutated logits / attention.
-- [ ] Caption the `pos = 0` RoPE-identity trap.
+- [x] Toggles in §6 Scene X. Side-by-side or overlay: healthy vs mutated logits / attention.
+- [x] Caption the `pos = 0` RoPE-identity trap.
 
 Exit: turning on interleaved RoPE at `pos = 1` moves logits; at `pos = 0` it does not.
 
@@ -393,6 +393,7 @@ src/
     sample-trace.ts        # V3 Scene S
     q8-block.ts            # V3 Scene Q
     tokenizer-vocab.ts     # trimmed Qwen3 vocab for fixtures
+    traps.ts               # V4 Scene X identity-trap toggles
     browser.ts             # in-tab entry; bundled
 viz/
   index.html
@@ -402,6 +403,7 @@ viz/
   trace-tiny.json          # recorded lesson; small, committable
 tests/
   trace.test.ts            # logits identity vs forward()
+  viz-v4.test.ts           # Scene X: interleaved pos=0 identity / pos=1 move
 ```
 
 `src/viz/` is a frontend, same rule as PLAN.md §4.7: the transformer does not see the DOM. Tests never need a browser. Playwright is out of scope until someone wants it; V0–V4 are asserted with `node:test` on traces plus a short manual click-through.

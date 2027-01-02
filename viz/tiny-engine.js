@@ -1058,7 +1058,7 @@ function runTinyTrace(tokens, opts = {}) {
     }
   }
   const weights = allocQwen3Weights(config, tinyFill);
-  const model = createQwen3Model(config, weights);
+  const model = createQwen3Model(config, weights, opts.backend);
   const cache = createKvCache(config);
   const sink = createTraceSink();
   const out = new Float32Array(config.vocabSize);
@@ -3349,7 +3349,143 @@ function runQ8Trace(x = q8SynthRow()) {
     events
   };
 }
+
+// src/viz/traps.ts
+var DEFAULT_TRAPS = {
+  skipQKNorm: false,
+  interleavedRope: false,
+  fakeHeadDim: false
+};
+function ropeInterleaved(qOrK, nHeads, headDim, pos, theta) {
+  if (headDim % 2 !== 0) {
+    throw new Error(`RoPE head_dim ${headDim} must be even`);
+  }
+  const half = headDim / 2;
+  for (let h = 0; h < nHeads; h++) {
+    const base = h * headDim;
+    for (let i = 0; i < half; i++) {
+      const angle = pos * theta ** (-2 * i / headDim);
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const i0 = base + 2 * i;
+      const i1 = base + 2 * i + 1;
+      const x0 = qOrK[i0] ?? 0;
+      const x1 = qOrK[i1] ?? 0;
+      qOrK[i0] = x0 * cos - x1 * sin;
+      qOrK[i1] = x0 * sin + x1 * cos;
+    }
+  }
+}
+function trapBackend(flags) {
+  const headDim = tinyConfig().keyLength;
+  return {
+    ...naiveBackend,
+    rmsNorm(x, weight, eps, out) {
+      if (flags.skipQKNorm && x.length === headDim) {
+        out.set(x);
+        return;
+      }
+      naiveBackend.rmsNorm(x, weight, eps, out);
+    },
+    ropeNeoX: flags.interleavedRope ? ropeInterleaved : naiveBackend.ropeNeoX
+  };
+}
+function maxAbsDiff(a, b) {
+  const n = Math.max(a.length, b.length);
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    m = Math.max(m, Math.abs((a[i] ?? 0) - (b[i] ?? 0)));
+  }
+  return m;
+}
+function lastLogits(trace, pos) {
+  for (let i = trace.events.length - 1; i >= 0; i--) {
+    const e = trace.events[i];
+    if (e === void 0 || e.op !== "lm_head") continue;
+    if (pos !== void 0 && e.pos !== pos) continue;
+    const data = e.tensors["scratch.logits"]?.data;
+    if (data !== void 0) return data;
+  }
+  throw new Error("missing lm_head logits");
+}
+function findEvent(trace, pos, op) {
+  return trace.events.find((e) => e.pos === pos && e.op === op);
+}
+function reshapeQkv(t, trueDim, fakeDim) {
+  if (t.shape.length !== 2 || t.shape[1] !== trueDim) return t;
+  return { ...t, shape: [t.shape[0] ?? 0, fakeDim] };
+}
+function applyFakeHeadDim(trace, trueDim, fakeDim) {
+  const events = trace.events.map((e) => {
+    const tensors = {};
+    let changed = false;
+    for (const [k, v] of Object.entries(e.tensors)) {
+      const next = reshapeQkv(v, trueDim, fakeDim);
+      tensors[k] = next;
+      if (next !== v) changed = true;
+    }
+    if (!changed) return e;
+    return {
+      ...e,
+      tensors,
+      note: `${e.note ?? ""}  fake head_dim=${fakeDim} (hidden/n_heads); data is still ${trueDim}-wide`.trim()
+    };
+  });
+  return { ...trace, events };
+}
+function annotateMutated(trace, flags) {
+  if (!flags.skipQKNorm && !flags.interleavedRope) return trace;
+  const events = trace.events.map((e) => {
+    if (e.op === "qk_norm" && flags.skipQKNorm) {
+      return { ...e, note: "SKIPPED per-head RMS on Q/K \u2014 omitted QK-Norm smear" };
+    }
+    if (e.op === "rope" && flags.interleavedRope) {
+      return {
+        ...e,
+        note: "INTERLEAVED RoPE: pair (2i, 2i+1) instead of (i, i+d/2); identity at pos = 0"
+      };
+    }
+    return e;
+  });
+  return { ...trace, events };
+}
+function runTrapTrace(tokens = [...TINY_TOKENS], flags = {}, opts = {}) {
+  const f = { ...DEFAULT_TRAPS, ...flags };
+  const config = tinyConfig();
+  const trueHeadDim = config.keyLength;
+  const fakeHeadDim = config.embeddingLength / config.headCount;
+  const gemv2 = opts.gemv === true;
+  const healthy = runTinyTrace(tokens, { gemv: gemv2 });
+  let mutated = runTinyTrace(tokens, { gemv: gemv2, backend: trapBackend(f) });
+  mutated = annotateMutated(mutated, f);
+  if (f.fakeHeadDim) mutated = applyFakeHeadDim(mutated, trueHeadDim, fakeHeadDim);
+  const pos0Tokens = [tokens[0] ?? 0];
+  const interFlags = { skipQKNorm: false, interleavedRope: true, fakeHeadDim: false };
+  const healthy0 = runTinyTrace(pos0Tokens);
+  const inter0 = runTinyTrace(pos0Tokens, { backend: trapBackend(interFlags) });
+  const inter1 = tokens.length >= 2 ? runTinyTrace(tokens, { backend: trapBackend(interFlags) }) : inter0;
+  const logitsDiff = maxAbsDiff(lastLogits(mutated), lastLogits(healthy));
+  const pos0RopeDiff = maxAbsDiff(lastLogits(inter0), lastLogits(healthy0));
+  const pos1RopeDiff = maxAbsDiff(lastLogits(inter1), lastLogits(healthy));
+  const qHealthy = findEvent(healthy, tokens.length - 1, "gemv_q")?.tensors["scratch.q"]?.shape ?? [];
+  const qMutated = findEvent(mutated, tokens.length - 1, "gemv_q")?.tensors["scratch.q"]?.shape ?? [];
+  return {
+    tokens: [...tokens],
+    flags: f,
+    healthy,
+    mutated,
+    logitsDiff,
+    pos0RopeDiff,
+    pos1RopeDiff,
+    trueHeadDim,
+    fakeHeadDim,
+    qHealthyShape: [...qHealthy],
+    qMutatedShape: [...qMutated],
+    goldenDiff: maxAbsDiff(lastLogits(mutated), GOLDEN_LOGITS)
+  };
+}
 export {
+  DEFAULT_TRAPS,
   GEMV_OPS,
   GOLDEN_LOGITS,
   Q8_FIXTURE_QS,
@@ -3367,6 +3503,7 @@ export {
   runSampleTrace,
   runTinyTrace,
   runTokenizeTrace,
+  runTrapTrace,
   softmaxFrames,
   tinyConfig,
   tinyFill

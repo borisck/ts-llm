@@ -4,6 +4,7 @@ import {
   runSampleTrace,
   runTinyTrace,
   runTokenizeTrace,
+  runTrapTrace,
   softmaxFrames,
   TOKENIZE_FIXTURES,
 } from "./tiny-engine.js";
@@ -115,6 +116,7 @@ let trace = null;
 let tokTrace = null;
 let sampleTrace = null;
 let q8Trace = null;
+let trapTrace = null;
 let index = 0;
 let playing = false;
 let timer = 0;
@@ -142,9 +144,36 @@ function absMax(data, floor = 1e-6) {
   return m;
 }
 
+function isDecodeLike() {
+  return scene === "decode" || scene === "traps";
+}
+
+function currentDecodeTrace() {
+  return scene === "traps" ? trapTrace?.mutated : trace;
+}
+
+function healthyEvent() {
+  if (scene !== "traps" || !trapTrace) return null;
+  return trapTrace.healthy.events[index] ?? null;
+}
+
+function trapFlags() {
+  return {
+    skipQKNorm: $("trap-qk").checked,
+    interleavedRope: $("trap-rope").checked,
+    fakeHeadDim: $("trap-headdim").checked,
+  };
+}
+
+function mathTrapOn() {
+  return Boolean(trapTrace?.flags.skipQKNorm || trapTrace?.flags.interleavedRope);
+}
+
 function residualScale(pos) {
   let m = 1e-6;
-  for (const e of trace.events) {
+  const tr = currentDecodeTrace();
+  if (!tr) return m;
+  for (const e of tr.events) {
     if (e.pos !== pos) continue;
     for (const name of ["scratch.x", "scratch.dx", "scratch.xn"]) {
       const t = e.tensors[name];
@@ -167,6 +196,7 @@ function activeEvents() {
   if (scene === "tokenize") return tokTrace?.events ?? [];
   if (scene === "sample") return sampleTrace?.events ?? [];
   if (scene === "q8") return q8Trace?.events ?? [];
+  if (scene === "traps") return trapTrace?.mutated.events ?? [];
   return trace?.events ?? [];
 }
 
@@ -182,19 +212,22 @@ function pipelineOps() {
 }
 
 function startIndex() {
-  if (scene !== "decode" || !trace) return 0;
-  const pos = Math.max(0, trace.tokens.length - 1);
-  const i = trace.events.findIndex((e) => e.pos === pos);
+  if (!isDecodeLike()) return 0;
+  const tr = currentDecodeTrace();
+  if (!tr) return 0;
+  const pos = Math.max(0, tr.tokens.length - 1);
+  const i = tr.events.findIndex((e) => e.pos === pos);
   return i < 0 ? 0 : i;
 }
 
 function isGoldenTokens() {
-  return trace && trace.tokens.length === 2 && trace.tokens[0] === 3 && trace.tokens[1] === 7;
+  const tr = currentDecodeTrace() ?? trace;
+  return tr && tr.tokens.length === 2 && tr.tokens[0] === 3 && tr.tokens[1] === 7;
 }
 
 function canStepInto(ev) {
   if (!ev) return false;
-  if (scene === "decode") return Boolean(ev.gemv) || ev.op === "gqa";
+  if (isDecodeLike()) return Boolean(ev.gemv) || ev.op === "gqa";
   if (scene === "tokenize") return ev.op === "merge" && (ev.merge?.frames?.length ?? 0) > 1;
   if (scene === "sample") return ev.op === "dart" && (ev.dart?.length ?? 0) > 1;
   if (scene === "q8") return ev.op === "roundf" && (ev.qs?.length ?? 0) > 1;
@@ -239,11 +272,27 @@ function drawHeatmap(ctx, x, y, w, h, data, shape, scale, title) {
   const cols = shape.length === 2 ? shape[1] : shape[0];
   const cw = w / cols;
   const rh = h / rows;
+  const n = data?.length ?? 0;
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
-      const v = data[r * cols + c] ?? 0;
+      const idx = r * cols + c;
+      const bx = x + c * cw;
+      const by = y + r * rh;
+      const bw = Math.max(cw - 1, 1);
+      const bh = Math.max(rh - 1, 1);
+      if (idx >= n) {
+        ctx.fillStyle = "#1a1f28";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = "#e07070";
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx + bw, by + bh);
+        ctx.stroke();
+        continue;
+      }
+      const v = data[idx] ?? 0;
       ctx.fillStyle = color(v, scale);
-      ctx.fillRect(x + c * cw, y + r * rh, Math.max(cw - 1, 1), Math.max(rh - 1, 1));
+      ctx.fillRect(bx, by, bw, bh);
     }
   }
 }
@@ -277,11 +326,36 @@ function drawBars(ctx, x, y, w, h, data, scale, winner, title, grey) {
   }
 }
 
-function drawPairs(ctx, x, y, w, h, q, heads, dim, title) {
+function pairAt(q, hd, dim, i, pairing) {
+  if (pairing === "interleaved") {
+    return [q[hd * dim + 2 * i] ?? 0, q[hd * dim + 2 * i + 1] ?? 0];
+  }
+  const half = dim / 2;
+  return [q[hd * dim + i] ?? 0, q[hd * dim + i + half] ?? 0];
+}
+
+function drawPairing(ctx, cx, cy, R, m, q, heads, dim, pairing, stroke, fill, radius) {
+  const nPairs = dim / 2;
+  for (let hd = 0; hd < heads; hd++) {
+    ctx.strokeStyle = Array.isArray(stroke) ? stroke[hd % stroke.length] : stroke;
+    ctx.fillStyle = Array.isArray(fill) ? fill[hd % fill.length] : fill;
+    for (let i = 0; i < nPairs; i++) {
+      const [a, b] = pairAt(q, hd, dim, i, pairing);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + (a / m) * R, cy - (b / m) * R);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx + (a / m) * R, cy - (b / m) * R, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawPairs(ctx, x, y, w, h, q, heads, dim, title, opts = {}) {
   ctx.fillStyle = "#8b939e";
   ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
   ctx.fillText(title, x, y - 6);
-  const half = dim / 2;
   const pal = ["#e0b040", "#6b9fff"];
   let m = 1e-6;
   for (const v of q) m = Math.max(m, Math.abs(v));
@@ -298,21 +372,40 @@ function drawPairs(ctx, x, y, w, h, q, heads, dim, title) {
   ctx.moveTo(cx, cy - R);
   ctx.lineTo(cx, cy + R);
   ctx.stroke();
-  for (let hd = 0; hd < heads; hd++) {
-    ctx.strokeStyle = pal[hd % pal.length];
-    ctx.fillStyle = pal[hd % pal.length];
-    for (let i = 0; i < half; i++) {
-      const a = q[hd * dim + i] / m;
-      const b = q[hd * dim + i + half] / m;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(cx + a * R, cy - b * R);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(cx + a * R, cy - b * R, 3, 0, Math.PI * 2);
-      ctx.fill();
+  const pairing = opts.pairing ?? "neox";
+  if (opts.overlay) {
+    drawPairing(ctx, cx, cy, R, m, q, heads, dim, opts.overlay, "#5a6573", "#5a6573", 2);
+  }
+  drawPairing(ctx, cx, cy, R, m, q, heads, dim, pairing, pal, pal, 3);
+}
+
+function argmaxArr(data) {
+  let m = -Infinity;
+  let idx = 0;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i] ?? 0;
+    if (v > m) {
+      m = v;
+      idx = i;
     }
   }
+  return idx;
+}
+
+function drawSideBySideBars(ctx, pad, innerW, innerH, a, b, titleA, titleB) {
+  const scale = Math.max(absMax(a), absMax(b), 1e-6);
+  const gap = 18;
+  const h = (innerH - gap) / 2;
+  drawBars(ctx, pad, pad + 8, innerW, h - 8, a, scale, argmaxArr(a), titleA);
+  drawBars(ctx, pad, pad + 8 + h + gap, innerW, h - 8, b, scale, argmaxArr(b), titleB);
+}
+
+function drawSideBySideHeat(ctx, pad, innerW, innerH, a, b, titleA, titleB, scale) {
+  const sc = scale ?? Math.max(absMax(a.data), absMax(b.data), 1e-6);
+  const gap = 16;
+  const w = (innerW - gap) / 2;
+  drawHeatmap(ctx, pad, pad + 8, w, innerH - 8, a.data, a.shape, sc, titleA);
+  drawHeatmap(ctx, pad + w + gap, pad + 8, w, innerH - 8, b.data, b.shape, sc, titleB);
 }
 
 function drawGemvInto(ctx, pad, innerW, innerH, gemv, row) {
@@ -641,6 +734,8 @@ function drawStage(ev) {
     return;
   }
 
+  if (scene === "traps" && trapTrace && drawTrapStage(ctx, pad, innerW, innerH, ev)) return;
+
   const tensor = (name) => ev.tensors[name];
 
   if (ev.op === "embed" || ev.op === "gemv_q" || ev.op === "gemv_k" || ev.op === "gemv_v") {
@@ -685,7 +780,7 @@ function drawStage(ev) {
   if (ev.op === "kv_write") {
     const k = tensor("scratch.k");
     const v = tensor("scratch.v");
-    const nCtx = trace.config.contextLength;
+    const nCtx = currentDecodeTrace().config.contextLength;
     const slotW = Math.min(28, innerW / nCtx - 4);
     ctx.fillStyle = "#8b939e";
     ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
@@ -744,13 +839,109 @@ function drawStage(ev) {
   }
 }
 
+function drawTrapStage(ctx, pad, innerW, innerH, ev) {
+  const healthy = healthyEvent();
+  const pairing = trapTrace.flags.interleavedRope ? "interleaved" : "neox";
+  const overlay = pairing === "neox" ? "interleaved" : "neox";
+
+  if (ev.op === "rope") {
+    const q = ev.tensors["scratch.q"];
+    drawPairs(
+      ctx,
+      pad,
+      pad + 8,
+      innerW,
+      innerH - 28,
+      q.data,
+      q.shape[0],
+      q.shape[1],
+      `${pairing} pairs  grey = ${overlay}  pos ${ev.pos}`,
+      { pairing, overlay },
+    );
+    ctx.fillStyle = "#8b939e";
+    ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillText(
+      ev.pos === 0
+        ? "pos = 0: RoPE is identity for both pairings — this is why the golden fixture is step 2"
+        : `pos = 1: interleaved L∞ ${trapTrace.pos1RopeDiff.toExponential(2)} vs NeoX  (pos = 0 was ${trapTrace.pos0RopeDiff === 0 ? "0" : trapTrace.pos0RopeDiff.toExponential(2)})`,
+      pad,
+      pad + innerH - 4,
+    );
+    return true;
+  }
+
+  if (ev.op === "qk_norm" && healthy && (trapTrace.flags.skipQKNorm || trapTrace.flags.fakeHeadDim)) {
+    drawSideBySideHeat(
+      ctx,
+      pad,
+      innerW,
+      innerH,
+      healthy.tensors["scratch.q"],
+      ev.tensors["scratch.q"],
+      `healthy scratch.q ${JSON.stringify(healthy.tensors["scratch.q"].shape)}`,
+      `${trapTrace.flags.skipQKNorm ? "skipped RMS" : "fake shape"} ${JSON.stringify(ev.tensors["scratch.q"].shape)}`,
+    );
+    return true;
+  }
+
+  if ((ev.op === "gemv_q" || ev.op === "gemv_k" || ev.op === "gemv_v") && trapTrace.flags.fakeHeadDim && healthy) {
+    const name = `scratch.${ev.op.slice(-1)}`;
+    drawSideBySideHeat(
+      ctx,
+      pad,
+      innerW,
+      innerH,
+      healthy.tensors[name],
+      ev.tensors[name],
+      `healthy ${name} ${JSON.stringify(healthy.tensors[name].shape)}`,
+      `fake head_dim ${JSON.stringify(ev.tensors[name].shape)}  ${ev.tensors[name].data.length} cells`,
+    );
+    return true;
+  }
+
+  if (ev.op === "gqa" && healthy && mathTrapOn()) {
+    const hs = healthy.tensors["scores"];
+    const ms = ev.tensors["scores"];
+    const hp = healthy.tensors["probs"];
+    const mp = ev.tensors["probs"];
+    const sc = Math.max(absMax(hs.data), absMax(ms.data), 1e-6);
+    const gap = 14;
+    const colW = (innerW - gap) / 2;
+    const rowH = (innerH - 24) / 2;
+    drawHeatmap(ctx, pad, pad + 8, colW, rowH - 8, hs.data, hs.shape, sc, `healthy scores ${JSON.stringify(hs.shape)}`);
+    drawHeatmap(ctx, pad + colW + gap, pad + 8, colW, rowH - 8, ms.data, ms.shape, sc, `mutated scores ${JSON.stringify(ms.shape)}`);
+    drawHeatmap(ctx, pad, pad + 16 + rowH, colW, rowH - 8, hp.data, hp.shape, 1, "healthy probs");
+    drawHeatmap(ctx, pad + colW + gap, pad + 16 + rowH, colW, rowH - 8, mp.data, mp.shape, 1, "mutated probs");
+    return true;
+  }
+
+  if ((ev.op === "lm_head" || ev.op === "sample") && healthy && mathTrapOn()) {
+    const a = healthy.tensors["scratch.logits"].data;
+    const b = ev.tensors["scratch.logits"].data;
+    drawSideBySideBars(
+      ctx,
+      pad,
+      innerW,
+      innerH,
+      a,
+      b,
+      `healthy logits  argmax t${argmaxArr(a)}`,
+      `mutated logits  argmax t${argmaxArr(b)}  L∞ ${trapTrace.logitsDiff.toExponential(2)}`,
+    );
+    return true;
+  }
+
+  return false;
+}
+
 function drawSpark() {
   const canvas = $("spark");
   const { ctx, w, h } = fitCanvas(canvas);
   ctx.clearRect(0, 0, w, h);
-  if (scene !== "decode" || !trace) return;
+  const tr = currentDecodeTrace();
+  if (!isDecodeLike() || !tr) return;
   const pts = [];
-  for (const e of trace.events) {
+  for (const e of tr.events) {
     const x = e.tensors["scratch.x"];
     if (x) pts.push({ t: e.t, rms: x.rms });
   }
@@ -780,7 +971,7 @@ function drawSpark() {
 }
 
 function renderNumbers(ev) {
-  if (scene !== "decode") {
+  if (!isDecodeLike()) {
     const rows = [["formula", ev.note ?? ""], ["src", srcFor(ev)]];
     if (scene === "tokenize" && ev.op === "ids") {
       rows.push(["ids", (ev.ids ?? []).map((t) => t.id).join(", ")]);
@@ -829,6 +1020,15 @@ function renderNumbers(ev) {
   }
   if (into?.kind === "softmax") {
     rows.push(["into", `softmax ${["raw", "shift", "exp", "probs"][into.frame]}  ${into.frame + 1}/4`]);
+  }
+  if (scene === "traps" && trapTrace) {
+    rows.push(["pos=0 RoPE", `interleaved L∞ ${trapTrace.pos0RopeDiff === 0 ? "0" : fmt(trapTrace.pos0RopeDiff, 6)}`]);
+    rows.push(["pos=1 RoPE", `interleaved L∞ ${fmt(trapTrace.pos1RopeDiff, 6)}`]);
+    rows.push(["mutated L∞", trapTrace.logitsDiff === 0 ? "0" : fmt(trapTrace.logitsDiff, 6)]);
+    if (trapTrace.flags.fakeHeadDim) {
+      rows.push(["head_dim", `${trapTrace.trueHeadDim} → fake ${trapTrace.fakeHeadDim}`]);
+      rows.push(["Q shape", `${JSON.stringify(trapTrace.qHealthyShape)} → ${JSON.stringify(trapTrace.qMutatedShape)}`]);
+    }
   }
 
   let extra = "";
@@ -936,20 +1136,38 @@ function renderHeader(ev) {
     return;
   }
 
-  const toks = trace.tokens.map((id, i) => {
+  const tr = currentDecodeTrace();
+  const toks = tr.tokens.map((id, i) => {
     const cls = i === ev.pos ? "tok current" : "tok";
     return `<span class="${cls}">t${id}</span>`;
   });
   const next =
     ev.op === "sample" || ev.op === "lm_head"
-      ? `<span class="tok next">t${trace.sampledId}</span>`
+      ? `<span class="tok next">t${tr.sampledId}</span>`
       : `<span class="tok">?</span>`;
   $("prompt").innerHTML = `Prompt ${toks.join("")} ▸ ${next}`;
-  const layer = ev.layer === undefined ? "—" : `${ev.layer}/${trace.config.blockCount - 1}`;
-  $("meta").textContent = `pos ${ev.pos} · ${ev.scope} · token ${ev.token} · layer ${layer} · ${index + 1}/${trace.events.length}`;
+  const layer = ev.layer === undefined ? "—" : `${ev.layer}/${tr.config.blockCount - 1}`;
+  $("meta").textContent = `pos ${ev.pos} · ${ev.scope} · token ${ev.token} · layer ${layer} · ${index + 1}/${tr.events.length}`;
+
+  if (scene === "traps" && trapTrace) {
+    const ropeCap = `pos=0 RoPE identity  interleaved L∞ ${trapTrace.pos0RopeDiff === 0 ? "0" : trapTrace.pos0RopeDiff.toExponential(2)} · pos=1 interleaved L∞ ${trapTrace.pos1RopeDiff.toExponential(2)}  (golden is step 2)`;
+    if (mathTrapOn() && isGoldenTokens()) {
+      el.className = "checksum bad";
+      el.textContent = `GOLDEN_LOGITS fail  L∞ ${trapTrace.goldenDiff.toExponential(2)}  ·  ${ropeCap}`;
+    } else if (isGoldenTokens() && trapTrace.goldenDiff <= 1e-5) {
+      el.className = trapTrace.flags.fakeHeadDim ? "checksum custom" : "checksum ok";
+      el.textContent = trapTrace.flags.fakeHeadDim
+        ? `GOLDEN_LOGITS match  views lie  Q ${JSON.stringify(trapTrace.qMutatedShape)} vs ${JSON.stringify(trapTrace.qHealthyShape)}  ·  ${ropeCap}`
+        : `GOLDEN_LOGITS match  L∞ 0  ·  ${ropeCap}`;
+    } else {
+      el.className = "checksum custom";
+      el.textContent = `custom tokens  mutated L∞ ${trapTrace.logitsDiff.toExponential(2)}  ·  ${ropeCap}`;
+    }
+    return;
+  }
 
   const logits = lmHeadLogits();
-  const diff = logits ? maxAbs(logits, trace.goldenLogits) : Infinity;
+  const diff = logits ? maxAbs(logits, tr.goldenLogits) : Infinity;
   if (!isGoldenTokens()) {
     el.className = "checksum custom";
     el.textContent = `custom tokens  L∞ vs golden ${Number.isFinite(diff) ? diff.toExponential(2) : "—"}`;
@@ -963,14 +1181,15 @@ function renderHeader(ev) {
 }
 
 function renderFooter(ev) {
-  if (scene !== "decode") {
+  if (!isDecodeLike()) {
     $("tokens").innerHTML = scene === "tokenize" ? `UTF-8  ${tokTrace.ids.length} ids` : scene === "sample" ? `sample  t${sampleTrace.sampledId}` : "Q8_0 block";
     $("kv").innerHTML = "";
     drawSpark();
     return;
   }
-  $("tokens").innerHTML = `TOKENS ${trace.tokens.map((id, i) => (i === ev.pos ? `<strong>t${id}</strong>` : `t${id}`)).join("  ")}`;
-  const nCtx = trace.config.contextLength;
+  const tr = currentDecodeTrace();
+  $("tokens").innerHTML = `TOKENS ${tr.tokens.map((id, i) => (i === ev.pos ? `<strong>t${id}</strong>` : `t${id}`)).join("  ")}`;
+  const nCtx = tr.config.contextLength;
   let slots = "";
   for (let i = 0; i < nCtx; i++) {
     const cls = i === ev.pos ? "slot here" : i <= ev.pos ? "slot filled" : "slot";
@@ -1112,7 +1331,7 @@ function startPlay() {
 function jumpToOp(op) {
   const ev = eventAt();
   const events = activeEvents();
-  if (scene === "decode") {
+  if (isDecodeLike()) {
     const same = events.findIndex((e) => e.pos === ev.pos && e.op === op);
     if (same >= 0) {
       go(same);
@@ -1174,6 +1393,15 @@ function rerunTokenize() {
   });
 }
 
+function rerunTraps() {
+  const t0 = Number($("tok0").value);
+  const t1 = Number($("tok1").value);
+  trapTrace = runTrapTrace([t0, t1], trapFlags(), { gemv: true });
+  $("trap-qk").closest("label").classList.toggle("armed", trapFlags().skipQKNorm);
+  $("trap-rope").closest("label").classList.toggle("armed", trapFlags().interleavedRope);
+  $("trap-headdim").closest("label").classList.toggle("armed", trapFlags().fakeHeadDim);
+}
+
 function rerun() {
   stopPlay();
   into = null;
@@ -1184,6 +1412,7 @@ function rerun() {
     rerunSample();
     if (!q8Trace) q8Trace = runQ8Trace();
     rerunTokenize();
+    rerunTraps();
   } catch (err) {
     const el = $("error");
     el.hidden = false;
@@ -1197,9 +1426,10 @@ function rerun() {
 }
 
 function showSceneEdits() {
-  $("decode-edit").hidden = scene !== "decode" && scene !== "sample";
+  $("decode-edit").hidden = scene !== "decode" && scene !== "sample" && scene !== "traps";
   $("tokenize-edit").hidden = scene !== "tokenize";
   $("sample-edit").hidden = scene !== "sample";
+  $("traps-edit").hidden = scene !== "traps";
   for (const btn of $("scenes").querySelectorAll("button")) {
     btn.classList.toggle("current", btn.dataset.scene === scene);
   }
@@ -1315,6 +1545,18 @@ function main() {
     resyncSample();
   });
   $("seed").addEventListener("change", resyncSample);
+  const resyncTraps = () => {
+    const keep = index;
+    rerunTraps();
+    if (scene === "traps") {
+      into = null;
+      index = Math.max(0, Math.min(keep, trapTrace.mutated.events.length - 1));
+      render();
+    }
+  };
+  $("trap-qk").addEventListener("change", resyncTraps);
+  $("trap-rope").addEventListener("change", resyncTraps);
+  $("trap-headdim").addEventListener("change", resyncTraps);
   window.addEventListener("keydown", (e) => {
     if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
     if (e.key === "ArrowRight" || e.key === "n") {

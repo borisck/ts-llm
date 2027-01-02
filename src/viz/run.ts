@@ -3,7 +3,7 @@
  * No `fs`, no GGUF. Shared by the V1 recorder and the V2 in-tab bundle.
  */
 
-import { isQ8Matrix, type GemvMatrix } from "../math/backend.ts";
+import { isQ8Matrix, type GemvMatrix, type MathBackend } from "../math/backend.ts";
 import { createKvCache } from "../model/kv-cache.ts";
 import { createQwen3Model, type Qwen3Model } from "../model/qwen3.ts";
 import {
@@ -66,6 +66,8 @@ export type RecordedTrace = {
 export type RunTinyOptions = {
   /** Attach A/x/y on GEMV events for step-into. Default false (V1 JSON). */
   gemv?: boolean;
+  /** Mutated kernels for Scene X. Default naive f32. Identity path stays naive. */
+  backend?: MathBackend;
 };
 
 function tensorToJson(v: TensorView): JsonTensor {
@@ -183,7 +185,7 @@ export function runTinyTrace(tokens: number[], opts: RunTinyOptions = {}): Recor
   }
 
   const weights = allocQwen3Weights(config, tinyFill);
-  const model = createQwen3Model(config, weights);
+  const model = createQwen3Model(config, weights, opts.backend);
   const cache = createKvCache(config);
   const sink = createTraceSink();
   const out = new Float32Array(config.vocabSize);

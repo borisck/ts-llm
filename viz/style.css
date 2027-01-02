@@ -106,6 +106,10 @@ footer {
   vertical-align: middle;
 }
 
+.prompt-edit label.armed {
+  color: var(--bad);
+}
+
 .prompt {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
